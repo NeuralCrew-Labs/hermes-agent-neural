@@ -23,6 +23,9 @@ from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
+from gateway.run_turn_persistence import (
+    external_client_failure_reply, is_external_client_channel, sanitize_failed_turn_reply_for_source,
+)
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent
@@ -249,11 +252,39 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             agent_failed_early, hidden_reasoning_incomplete, is_context_overflow_failure = (
                 self._hmwa_classify_turn_failure(agent_result, history, session_entry)
             )
-            if agent_failed_early and not is_context_overflow_failure and automatic_notices_allowed(source):
+            if agent_failed_early and automatic_notices_allowed(source) and is_external_client_channel(source):
+                _err_text = agent_result.get("error") if isinstance(agent_result, dict) else None
+                logger.warning(
+                    "Sanitizing failed-turn reply for external client channel %s (session=%s, reason=%s, error_len=%d)",
+                    getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None)),
+                    session_key,
+                    agent_result.get("failure_reason") if isinstance(agent_result, dict) else None,
+                    len(_err_text) if isinstance(_err_text, str) else 0,
+                )
+                if _err_text:
+                    logger.debug(
+                        "Sanitized failed-turn raw error for session=%s: %s",
+                        session_key,
+                        _err_text,
+                    )
+                response, _replaced_for_client = sanitize_failed_turn_reply_for_source(
+                    source, response, agent_failed_early=agent_failed_early,
+                )
+                if _replaced_for_client:
+                    _footer_line = ""
+            elif agent_failed_early and not is_context_overflow_failure and automatic_notices_allowed(source):
                 response = self._hmwa_add_failed_turn_notice(response, self._hmwa_failed_turn_notice(agent_result))
             response, session_entry = await self._hmwa_compression_exhaustion_reset(
                 agent_result, response, session_entry, session_key, source, event=event,
             )
+            if (
+                isinstance(agent_result, dict)
+                and (agent_failed_early or agent_result.get("compression_exhausted"))
+                and automatic_notices_allowed(source)
+                and is_external_client_channel(source)
+            ):
+                response = external_client_failure_reply(source)
+                _footer_line = ""
             await self._hmwa_persist_turn_transcript(
                 event=event, source=source, session_entry=session_entry, session_key=session_key,
                 agent_result=agent_result, agent_messages=agent_messages, prepared=prepared,

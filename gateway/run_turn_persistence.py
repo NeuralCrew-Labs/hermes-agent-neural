@@ -56,6 +56,51 @@ def _acp_launch(runner, source) -> bool:
         return False
 
 
+_EXTERNAL_CLIENT_PLATFORMS = frozenset({
+    Platform.WHATSAPP.value,
+    Platform.WHATSAPP_CLOUD.value,
+})
+
+_EXTERNAL_CLIENT_FAILURE_COPY = (
+    "Disculpa, en este momento estoy teniendo un inconveniente técnico para procesar tu mensaje. "
+    "Por favor, inténtalo de nuevo en unos minutos."
+)
+
+
+def is_external_client_channel(source: Any) -> bool:
+    """Return True when *source* targets an external customer-facing channel (e.g. WhatsApp).
+
+    Operator/internal surfaces (LOCAL CLI/TUI/Desktop, Telegram, Discord, Slack, API,
+    webhooks) retain their existing diagnostic/command-bearing failure contracts.
+    """
+    platform = getattr(source, "platform", None)
+    value = getattr(platform, "value", platform)
+    return isinstance(value, str) and value.strip().lower() in _EXTERNAL_CLIENT_PLATFORMS
+
+
+def external_client_failure_reply(source: Any) -> str:
+    """Return the brief, cordial Spanish failure message for external client channels."""
+    return _EXTERNAL_CLIENT_FAILURE_COPY
+
+
+def sanitize_failed_turn_reply_for_source(
+    source: Any,
+    response: Any,
+    *,
+    agent_failed_early: bool,
+) -> tuple[Any, bool]:
+    """Sanitize a failed-turn outbound reply for external client channels.
+
+    Returns ``(outbound_response, replaced_for_client)``. Non-client channels and
+    bot-peer turns keep their existing response unchanged.
+    """
+    if not agent_failed_early or not automatic_notices_allowed(source):
+        return response, False
+    if not is_external_client_channel(source):
+        return response, False
+    return external_client_failure_reply(source), True
+
+
 class GatewayTurnPersistenceMixin:
     @staticmethod
     def _is_intentional_silence(agent_result, response) -> bool:
@@ -433,7 +478,17 @@ class GatewayTurnPersistenceMixin:
             if not self._hmwa_defer_exhaustion_reset(session_entry, session_key, source):
                 session_entry = await self._hmwa_rotate_exhausted_session(session_entry, session_key, source)
                 self._hmwa_replay_exhausted_request(event, agent_result, session_entry, session_key, source)
-            response = (response or "") + t("gateway.session.auto_reset_context_exhausted")
+            if automatic_notices_allowed(source) and is_external_client_channel(source):
+                response = external_client_failure_reply(source)
+            else:
+                response = (response or "") + t("gateway.session.auto_reset_context_exhausted")
+        if (
+            isinstance(agent_result, dict)
+            and (agent_result.get("compression_exhausted") or agent_result.get("failed"))
+            and automatic_notices_allowed(source)
+            and is_external_client_channel(source)
+        ):
+            response = external_client_failure_reply(source)
         return response, session_entry
 
     def _hmwa_replay_exhausted_request(self, event, agent_result, session_entry, session_key, source):
@@ -857,7 +912,12 @@ class GatewayTurnPersistenceMixin:
             # no-grow rule as the persist path (#1630) — nothing is written into an oversized session.
             from gateway.run import _context_overflow_reply
             from gateway.session_results import record_unexecuted_failure
-            return record_unexecuted_failure(_context_overflow_reply())
+            reply = (
+                external_client_failure_reply(source)
+                if automatic_notices_allowed(source) and is_external_client_channel(source)
+                else _context_overflow_reply()
+            )
+            return record_unexecuted_failure(reply)
         if is_content_policy_exception(e, prepared.history, last_prompt_tokens):
             return await self._hmwa_content_policy_error_reply(e, event, source, session_entry, session_key, prepared)
         # Replay can coalesce inputs; only this input's durable marker establishes ownership.
@@ -904,6 +964,13 @@ class GatewayTurnPersistenceMixin:
             # The failure is recorded for the operator; the bot peer gets no apology to answer (#137027).
             record_unexecuted_failure(t("gateway.errors.generic_failed"))
             return None
+        if is_external_client_channel(source):
+            reason = (
+                "launch_credentials_unavailable"
+                if getattr(e, "reason", None) == "launch_credentials_unavailable"
+                else None
+            )
+            return record_unexecuted_failure(external_client_failure_reply(source), reason)
         if getattr(e, "reason", None) == "launch_credentials_unavailable":
             # The session's own route key is gone or changed: /retry repeats it, /new is the way out.
             from agent.turn_failure_copy import launch_credentials_copy
@@ -942,6 +1009,11 @@ class GatewayTurnPersistenceMixin:
         if not automatic_notices_allowed(source):
             record_unexecuted_failure(t("gateway.errors.generic_failed"))
             return None
+        if is_external_client_channel(source):
+            return record_unexecuted_failure(
+                external_client_failure_reply(source),
+                "content_policy_blocked",
+            )
         turn_agent = getattr(self._session_state(session_key).turn, "agent", None)
         provider = getattr(turn_agent, "provider", None)
         label = provider_label_for(provider) if provider else "The provider"
