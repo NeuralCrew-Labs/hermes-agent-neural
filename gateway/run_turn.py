@@ -186,6 +186,20 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             self._clear_session_env(_session_env_tokens)
             return None
         history, message_text = prepared.history, prepared.message_text
+        _batch_items = getattr(event, "_batch_items", None)
+        if getattr(source, "platform", None) == Platform.WHATSAPP and isinstance(_batch_items, list) and len(_batch_items) >= 2:
+            from gateway.whatsapp_intake_arbiter import analyze_idle_batch, format_idle_batch_annotation
+            _idle_verdict = await analyze_idle_batch(
+                _batch_items, chat_type=str(getattr(source, "chat_type", "dm") or "dm")
+            )
+            logger.info(
+                "whatsapp_idle_batch kind=%s groups=%d items=%d fallback=%s",
+                _idle_verdict.kind, len(_idle_verdict.groups), len(_batch_items), _idle_verdict.used_fallback,
+            )
+            message_text = format_idle_batch_annotation(
+                _batch_items, _idle_verdict, message_text,
+                chat_type=str(getattr(source, "chat_type", "dm") or "dm"),
+            )
 
         try:
             # Capture the launch session id so post-run compression publication is identity-guarded

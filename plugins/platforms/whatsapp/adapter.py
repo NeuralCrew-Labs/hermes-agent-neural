@@ -646,7 +646,11 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     _DEFAULT_BRIDGE_DIR = None  # resolved in __init__
     splits_long_messages = True  # send() chunks via truncate_message()
     serial_receive_loop = True  # the bridge poll loop awaits each media message before the next
-    _TEXT_BATCH_DEFAULT_DELAY_S: float = 4.0
+    _TEXT_BATCH_DEFAULT_DELAY_S: float = 5.0
+    _TEXT_BATCH_DEFAULT_SPLIT_DELAY_S: float = 6.5
+    _TEXT_BATCH_DEFAULT_PRESENCE_EXTEND_S: float = 4.0
+    _TEXT_BATCH_DEFAULT_HARD_CAP_S: float = 20.0
+    _MULTIMODAL_BATCHING_DEFAULT: bool = True
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.WHATSAPP)

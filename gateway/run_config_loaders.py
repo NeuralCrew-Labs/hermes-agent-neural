@@ -76,7 +76,7 @@ def _profile_channel_overrides(home: Path, platform: Platform):
 
 DEFAULT_HUMAN_DELAY_RANGE_MS: tuple[int, int] = (800, 2500)
 
-_BUSY_INPUT_MODES = {"interrupt", "queue", "steer"}
+_BUSY_INPUT_MODES = {"interrupt", "queue", "steer", "smart"}
 
 
 def streaming_config_for_source(runner, source):
@@ -446,7 +446,7 @@ class GatewayConfigLoadersMixin:
     def _load_busy_input_mode(cls) -> str:
         """Gateway drain-time busy-input behavior from env/config (default ``queue``)."""
         mode = cls._env_or_cfg_str("HERMES_GATEWAY_BUSY_INPUT_MODE", "display", "busy_input_mode").lower()
-        return mode if mode in {"interrupt", "steer"} else "queue"
+        return mode if mode in {"interrupt", "steer", "smart"} else "queue"
 
     @classmethod
     def _load_busy_text_mode(cls) -> str:

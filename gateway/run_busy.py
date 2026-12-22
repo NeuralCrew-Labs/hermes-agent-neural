@@ -106,9 +106,9 @@ class GatewayBusySessionMixin:
     """Busy-session queueing, slot claims, slash dispatch tables, destructive-slash confirmation."""
 
     def _queue_during_drain_enabled(self, busy_input_mode: Optional[str] = None) -> bool:
-        # "queue"/"steer" mean messages survive a restart (queued for the new process); "interrupt" drops.
+        # "queue"/"steer"/"smart" mean messages survive a restart (queued for the new process); "interrupt" drops.
         mode = busy_input_mode or self._busy_input_mode
-        return self._restart_requested and mode in {"queue", "steer"}
+        return self._restart_requested and mode in {"queue", "steer", "smart"}
 
     def _overflow_queue(self, session_key: str):
         """The session's FIFO overflow list, or None when no session state exists yet."""
@@ -953,6 +953,118 @@ class GatewayBusySessionMixin:
         except Exception as e:
             logger.debug("Failed to send busy-ack: %s", e)
 
+    def _load_recent_history_for_quick_reply(self, session_key: str, *, limit: int = 6) -> list[dict[str, Any]]:
+        """Best-effort read-only slice of recent transcript messages for parallel quick replies."""
+        store = getattr(self, "session_store", None)
+        if store is None:
+            return []
+        try:
+            peek = getattr(store, "peek_session_id", None)
+            session_id = peek(session_key) if callable(peek) else None
+            transcript = store.load_transcript(session_id or session_key) or []
+            return [m for m in transcript[-limit:] if isinstance(m, dict)]
+        except Exception as exc:  # health: allow BLE001 -- quick reply falls back to empty history
+            logger.debug("quick_reply history read skipped for %s: %s", session_key, exc)
+            return []
+
+    async def _deliver_whatsapp_quick_reply(
+        self, event: MessageEvent, source: SessionSource, adapter: Any, ctx: Any, reply_text: str,
+    ) -> None:
+        """Edit the active unexpired progress bubble in place + emit reset, else send directly."""
+        formatted = adapter.format_message(reply_text) if hasattr(adapter, "format_message") else reply_text
+        bubble_id = getattr(ctx, "_progress_bubble_msg_id", None) if ctx is not None else None
+        bubble_expired = bool(getattr(ctx, "_progress_bubble_expired", False)) if ctx is not None else True
+        bubble_created = getattr(ctx, "_progress_bubble_created_at", None) if ctx is not None else None
+        bubble_age = (time.monotonic() - float(bubble_created)) if bubble_created is not None else 0.0
+        edited = False
+        if bubble_id and not bubble_expired and bubble_age < 840.0 and hasattr(adapter, "edit_message"):
+            try:
+                res = await adapter.edit_message(
+                    chat_id=source.chat_id, message_id=str(bubble_id), content=formatted,
+                )
+                edited = bool(getattr(res, "success", False))
+            except Exception as exc:  # health: allow BLE001 -- fall back to direct send
+                logger.debug("quick_reply bubble edit failed for %s: %s", source.chat_id, exc)
+        if not edited:
+            await self._send_busy_reply(event, adapter, formatted)
+        if ctx is not None:
+            ctx._progress_bubble_msg_id = None
+            ctx._progress_bubble_created_at = None
+            ctx._progress_bubble_expired = False
+            ctx.is_first_turn = False
+            ctx._progress_phase_started_at = time.monotonic()
+            pq = getattr(ctx, "progress_queue", None)
+            if pq is not None and hasattr(pq, "put"):
+                pq.put(("__reset__",))
+
+    async def _handle_whatsapp_smart_busy(
+        self, event: MessageEvent, source: SessionSource, session_key: str,
+        adapter: Any, state: Any, running_agent: Any,
+    ) -> bool:
+        """Route a busy WhatsApp message/burst via the AI arbiter.
+
+        Returns True when consumed (STEER, QUICK_REPLY, or ABSORB); False when the caller must
+        enqueue the event into the FIFO (QUEUE or any fail-safe fallback).
+        """
+        from gateway.platforms.helpers import build_batch_item
+        from gateway.whatsapp_intake_arbiter import arbitrate_busy_batch, generate_quick_reply
+
+        batch_items = list(getattr(event, "_batch_items", None) or ()) or [build_batch_item(event)]
+        if getattr(event, "media_urls", None):
+            prepared_text = await self._prepare_busy_steer_text(event)
+            if prepared_text and len(batch_items) == 1 and not batch_items[0].get("text"):
+                batch_items[0] = {**batch_items[0], "text": prepared_text}
+
+        ctx = state.turn.ctx if state is not None else None
+        running_ev = state.turn.running_event() if state is not None else None
+        last_prog = getattr(ctx, "last_progress_msg", None) if ctx is not None else None
+        active_context = {
+            "user_intent": getattr(ctx, "user_intent", None) or getattr(running_ev, "text", None) or "",
+            "current_step": (last_prog[0] if isinstance(last_prog, list) and last_prog else "") or "",
+            "recent_steps": tuple(getattr(ctx, "_progress_recent_steps", None) or ()),
+            "elapsed_s": int(max(0.0, time.time() - float(getattr(state.turn, "started_ts", 0.0) or time.time())))
+            if state is not None else 0,
+        }
+        chat_type = str(getattr(source, "chat_type", "dm") or "dm")
+        verdict = await arbitrate_busy_batch(
+            active_context=active_context, batch_items=batch_items, chat_type=chat_type,
+        )
+        logger.info(
+            "whatsapp_smart_busy action=%s confidence=%.2f fallback=%s items=%d session=%s",
+            verdict.action, verdict.confidence, verdict.used_fallback, len(batch_items), session_key,
+        )
+        if verdict.action == "ABSORB":
+            return True
+        if verdict.action == "QUEUE":
+            return False
+        if verdict.action == "STEER":
+            outcome = await self._resolve_busy_steer_or_redirect(event, session_key, "steer", running_agent)
+            if not outcome.steered:
+                return False
+            if ctx is not None:
+                recent = getattr(ctx, "_progress_recent_steps", None)
+                if isinstance(recent, list):
+                    recent.append("Ajuste del usuario aplicado en curso")
+                    if len(recent) > 4:
+                        del recent[:-4]
+                pq = getattr(ctx, "progress_queue", None)
+                if pq is not None and hasattr(pq, "put"):
+                    pq.put("incorporando el ajuste que acabas de pedir")
+            return True
+        if verdict.action == "QUICK_REPLY":
+            recent_history = self._load_recent_history_for_quick_reply(session_key)
+            reply_text = await generate_quick_reply(
+                active_context=active_context,
+                recent_history=recent_history,
+                batch_items=batch_items,
+                chat_type=chat_type,
+            )
+            if not reply_text:
+                return False
+            await self._deliver_whatsapp_quick_reply(event, source, adapter, ctx, reply_text)
+            return True
+        return False
+
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
         # handling, without merging their text into an already queued human message.
@@ -1006,12 +1118,24 @@ class GatewayBusySessionMixin:
         if (
             event.message_type == MessageType.TEXT
             and self._effective_busy_text_mode(event.source) == "queue"
-            and effective_mode != "steer"
+            and effective_mode not in {"steer", "smart"}
         ):
             return False
 
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
+        if (
+            effective_mode == "smart"
+            and getattr(event.source, "platform", None) == Platform.WHATSAPP
+            and running_agent is not None
+            and running_agent is not _AGENT_PENDING_SENTINEL
+        ):
+            consumed = await self._handle_whatsapp_smart_busy(
+                event, event.source, session_key, adapter, _busy_state, running_agent,
+            )
+            if not consumed:
+                self._queue_or_replace_pending_event(session_key, event)
+            return True
         _steer = await self._resolve_busy_steer_or_redirect(event, session_key, effective_mode, running_agent)
         # Queue as the next turn — skipped after a successful steer/redirect (the text is already in
         # the run and must NOT replay). FIFO gives each text its own turn (raw merge would join them).

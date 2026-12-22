@@ -826,9 +826,11 @@ class GatewayInboundMixin(
         running_agent = state.turn.agent if state else None
         adapter = self._delivery_adapter_for(source)
         if (self._draining or adapter is None or running_agent is None or running_agent is _AGENT_PENDING_SENTINEL
-                or (event.message_type == MessageType.TEXT and mode != "steer" and not superseded
+                or (event.message_type == MessageType.TEXT and mode not in {"steer", "smart"} and not superseded
                     and self._effective_busy_text_mode(source) == "queue")):
             return False
+        if mode == "smart" and not superseded and getattr(source, "platform", None) == Platform.WHATSAPP:
+            return await self._handle_whatsapp_smart_busy(event, source, _quick_key, adapter, state, running_agent)
         outcome = await self._resolve_busy_steer_or_redirect(event, _quick_key, mode, running_agent)
         note_busy_outcome(event, outcome)
         await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, outcome)
@@ -884,6 +886,15 @@ class GatewayInboundMixin(
         if effective_busy_input_mode == "steer":
             self._hm_busy_steer(event, running_agent, _quick_key)
             return None
+        if effective_busy_input_mode == "smart" and getattr(source, "platform", None) == Platform.WHATSAPP:
+            adapter = self._delivery_adapter_for(source)
+            if adapter is not None:
+                consumed = await self._handle_whatsapp_smart_busy(
+                    event, source, _quick_key, adapter, _ra_state, running_agent,
+                )
+                if not consumed:
+                    self._queue_or_replace_pending_event(_quick_key, event)
+                return None
         # Subagent protection: an interrupt cascades through ``_active_children`` and aborts
         # in-flight delegate_task work (/stop reached its handler above — still an escape hatch).
         # Compression protection: an interrupt would start a new turn on the pre-rotation parent
@@ -1323,6 +1334,26 @@ class GatewayInboundMixin(
             raise AuthorityRefusal('profile_mismatch')
         return False, None
 
+    async def _apply_whatsapp_idle_batch_analysis(self, event: MessageEvent, source: SessionSource) -> None:
+        """Analyze a multi-bubble WhatsApp idle burst before authority serialization drops ``_batch_items``."""
+        if getattr(source, "platform", None) != Platform.WHATSAPP:
+            return
+        batch_items = getattr(event, "_batch_items", None)
+        if not isinstance(batch_items, list) or len(batch_items) < 2:
+            return
+        from gateway.whatsapp_intake_arbiter import analyze_idle_batch, format_idle_batch_annotation
+
+        chat_type = str(getattr(source, "chat_type", "dm") or "dm")
+        verdict = await analyze_idle_batch(batch_items, chat_type=chat_type)
+        logger.info(
+            "whatsapp_idle_batch kind=%s groups=%d items=%d fallback=%s",
+            verdict.kind, len(verdict.groups), len(batch_items), verdict.used_fallback,
+        )
+        event.text = format_idle_batch_annotation(
+            batch_items, verdict, event.text or "", chat_type=chat_type,
+        )
+        event._batch_items = []  # prevent double execution on downstream run_turn.py
+
     async def _hm_admit_to_fifo(
         self, authority: Any, event: MessageEvent, source: SessionSource, _quick_key: str, busy: bool,
     ) -> tuple[bool, Optional[str]]:
@@ -1338,6 +1369,8 @@ class GatewayInboundMixin(
         if busy and (await self._route_plaintext_approval_while_busy(event, _quick_key)
                      or await self._hm_busy_preempt(event, source, _quick_key)):
             return True, None
+        if not busy:
+            await self._apply_whatsapp_idle_batch_analysis(event, source)
         _consumed, _consumer_reply = await self._hm_post_admission_consume(event, source, _quick_key)
         if _consumed:
             return True, _consumer_reply

@@ -49,7 +49,15 @@ _BUSY_MODE_BEHAVIOR = {
     "queue": ("gateway.busy.behavior_queue_short", "gateway.busy.behavior_queue_long"),
     "steer": ("gateway.busy.behavior_steer_short", "gateway.busy.behavior_steer_long"),
     "interrupt": ("gateway.busy.behavior_interrupt_short", "gateway.busy.behavior_interrupt_long"),
+    "smart": (
+        "evalúa con IA cada mensaje en curso (ajustar, responder rápido, encolar o absorber)",
+        "evaluará con IA cada mensaje en curso para ajustar la tarea, responder rápido en paralelo, encolar o absorber",
+    ),
 }
+
+
+def _busy_mode_text(key_or_text: str) -> str:
+    return t(key_or_text) if key_or_text.startswith("gateway.") else key_or_text
 
 # /diff argument -> diff mode (unknown args leave the mode unchanged).
 _DIFF_MODE_BY_ARG = {**dict.fromkeys(("staged", "--staged", "cached", "--cached"), "staged"),
@@ -1119,7 +1127,7 @@ class GatewaySlashCommandsMixin(
         live = local_live(self, event.source)
         if not arg or arg == "status":
             mode = session_busy_mode(self, live) if live is not None else self._effective_busy_input_mode(event.source)
-            behavior = t(_BUSY_MODE_BEHAVIOR.get(mode, _BUSY_MODE_BEHAVIOR["interrupt"])[0])
+            behavior = _busy_mode_text(_BUSY_MODE_BEHAVIOR.get(mode, _BUSY_MODE_BEHAVIOR["interrupt"])[0])
             return EphemeralReply(t("gateway.busy.status", mode=mode, behavior=behavior))
         if arg not in _BUSY_MODE_BEHAVIOR:
             return EphemeralReply(t("gateway.busy.unknown_mode", arg=arg))
@@ -1143,7 +1151,7 @@ class GatewaySlashCommandsMixin(
         adapter = self._delivery_adapter_for(event.source)
         if adapter is not None:
             adapter._busy_text_mode = self._effective_busy_text_mode(event.source)
-        return EphemeralReply(t("gateway.busy.set", mode=arg, behavior=t(_BUSY_MODE_BEHAVIOR[arg][1])))
+        return EphemeralReply(t("gateway.busy.set", mode=arg, behavior=_busy_mode_text(_BUSY_MODE_BEHAVIOR[arg][1])))
 
     async def _handle_footer_command(self, event: MessageEvent) -> str:
         """Handle /footer command — toggle the runtime-metadata footer."""

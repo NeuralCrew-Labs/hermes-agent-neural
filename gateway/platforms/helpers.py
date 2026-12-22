@@ -1443,32 +1443,31 @@ def _clamp_batch_float(raw: Any, default: float, min_val: float, max_val: float)
 
 
 def resolve_batch_params_for_event(adapter: Any, event: Optional[MessageEvent]) -> dict[str, Any]:
-    """Return effective batching parameters for *event*, applying per-profile overrides when present."""
-    delay = float(getattr(adapter, "_text_batch_delay_seconds", 0.3))
-    split_delay = float(getattr(adapter, "_text_batch_split_delay_seconds", 1.0))
-    presence_extend = float(getattr(adapter, "_text_batch_presence_extend_seconds", 0.0))
-    hard_cap = float(getattr(adapter, "_text_batch_hard_cap_seconds", 12.0))
-    multimodal = bool(getattr(adapter, "_multimodal_batching", False))
-    extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
-    overrides_map = extra.get("profile_batch_overrides")
-    if isinstance(overrides_map, dict) and event is not None and getattr(event, "source", None) is not None:
-        profile = None
-        with contextlib.suppress(Exception):
-            profile = adapter._session_key_profile(event.source)
-        profile_cfg = overrides_map.get(profile or "default")
-        if isinstance(profile_cfg, dict):
-            delay = _clamp_batch_float(profile_cfg.get("text_batch_delay_seconds"), delay, 0.0, 10.0)
-            split_delay = _clamp_batch_float(profile_cfg.get("text_batch_split_delay_seconds"), max(split_delay, delay), delay, 15.0)
-            presence_extend = _clamp_batch_float(profile_cfg.get("text_batch_presence_extend_seconds"), presence_extend, 0.0, 5.0)
-            hard_cap = _clamp_batch_float(profile_cfg.get("text_batch_hard_cap_seconds"), hard_cap, delay, 30.0)
-            if "multimodal_batching" in profile_cfg:
-                multimodal = bool(profile_cfg.get("multimodal_batching"))
+    """Return effective platform-level batching parameters for *event*."""
     return {
-        "delay": delay,
-        "split_delay": split_delay,
-        "presence_extend": presence_extend,
-        "hard_cap": hard_cap,
-        "multimodal": multimodal,
+        "delay": float(getattr(adapter, "_text_batch_delay_seconds", 0.3)),
+        "split_delay": float(getattr(adapter, "_text_batch_split_delay_seconds", 1.0)),
+        "presence_extend": float(getattr(adapter, "_text_batch_presence_extend_seconds", 0.0)),
+        "hard_cap": float(getattr(adapter, "_text_batch_hard_cap_seconds", 12.0)),
+        "multimodal": bool(getattr(adapter, "_multimodal_batching", False)),
+    }
+
+
+def build_batch_item(event: MessageEvent) -> dict[str, Any]:
+    """Capture structured metadata for one inbound bubble inside a burst batch."""
+    src = getattr(event, "source", None)
+    media_types = list(getattr(event, "media_types", None) or ())
+    msg_type = getattr(event, "message_type", None)
+    if not media_types and msg_type is not None and msg_type != MessageType.TEXT:
+        media_types = [str(getattr(msg_type, "value", msg_type))]
+    return {
+        "sender_id": getattr(src, "user_id", None),
+        "sender_name": getattr(src, "user_name", None),
+        "timestamp": time.time(),
+        "text": str(getattr(event, "text", "") or "").strip(),
+        "media_types": media_types,
+        "reply_to_id": getattr(event, "reply_to_message_id", None),
+        "message_id": getattr(event, "message_id", None),
     }
 
 
@@ -1485,6 +1484,11 @@ def should_batch_inbound_event(adapter: Any, event: MessageEvent) -> bool:
 
 def merge_inbound_batch_event(existing: MessageEvent, incoming: MessageEvent, append_text_fn: Any, pad_inline_fn: Any = None) -> None:
     """Merge *incoming* bubble (text and/or media) into *existing* batch event in place."""
+    items = getattr(existing, "_batch_items", None)
+    if not isinstance(items, list):
+        items = [build_batch_item(existing)]
+        existing._batch_items = items  # type: ignore[attr-defined]
+    items.append(build_batch_item(incoming))
     existing._batch_chunk_count = getattr(existing, "_batch_chunk_count", 1) + 1  # type: ignore[attr-defined]
     if incoming.text:
         existing.text = append_text_fn(existing.text, incoming.text)

@@ -2432,7 +2432,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         self._text_batch_hard_cap_seconds = self._coerce_float_extra(
             "text_batch_hard_cap_seconds", max(self._TEXT_BATCH_DEFAULT_HARD_CAP_S, self._text_batch_delay_seconds),
             min_value=self._text_batch_delay_seconds, max_value=self._TEXT_BATCH_MAX_HARD_CAP_S)
-        self._multimodal_batching = bool((getattr(self.config, "extra", None) or {}).get("multimodal_batching", False))
+        default_mm = bool(getattr(self, "_MULTIMODAL_BATCHING_DEFAULT", False))
+        self._multimodal_batching = bool((getattr(self.config, "extra", None) or {}).get("multimodal_batching", default_mm))
 
     def _should_batch_event(self, event: MessageEvent) -> bool:
         from gateway.platforms.helpers import should_batch_inbound_event
@@ -2461,7 +2462,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Buffer a text/multimodal event (merging into a pending one) and restart the flush timer."""
         if self._drop_unresolved(event):
             return
-        from gateway.platforms.helpers import merge_inbound_batch_event
+        from gateway.platforms.helpers import build_batch_item, merge_inbound_batch_event
         key = self._text_batch_key(event)
         existing = self._pending_text_batches.get(key)
         if existing is None:
@@ -2469,6 +2470,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             existing._batch_first_ts = time.monotonic()  # type: ignore[attr-defined]
             existing._batch_chunk_count = 1  # type: ignore[attr-defined]
             existing._last_chunk_len = len(event.text or "")  # type: ignore[attr-defined]
+            existing._batch_items = [build_batch_item(event)]  # type: ignore[attr-defined]
         else:
             merge_inbound_batch_event(existing, event, _append_text, pad_inline_flags)
         prior_task = self._pending_text_batch_tasks.get(key)
