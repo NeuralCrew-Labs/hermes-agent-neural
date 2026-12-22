@@ -226,9 +226,23 @@ class WhatsAppBehaviorMixin(OwnAccessPolicyMixin):
         return bool(quoted_participant) and quoted_participant in self._bot_ids_from_message(data)
 
     def _whatsapp_group_social_arbiter_enabled(self) -> bool:
-        """True when passive observation + AI group social arbitration is enabled in ``extra``."""
+        """True when passive observation + AI group social arbitration is enabled (opt-out by default)."""
         extra = getattr(getattr(self, "config", None), "extra", None) or {}
-        return bool(extra.get("group_social_arbiter", False))
+        if extra.get("group_social_arbiter") is not None:
+            raw = extra["group_social_arbiter"]
+            return raw.strip().lower() in _TRUTHY if isinstance(raw, str) else bool(raw)
+        env_raw = _get_wsecret("WHATSAPP_GROUP_SOCIAL_ARBITER")
+        if env_raw is not None and str(env_raw).strip() != "":
+            return str(env_raw).strip().lower() in _TRUTHY
+        try:
+            from gateway.group_social_arbiter import load_root_whatsapp_group_defaults
+
+            root_raw = load_root_whatsapp_group_defaults().get("group_social_arbiter")
+            if root_raw is not None:
+                return root_raw.strip().lower() in _TRUTHY if isinstance(root_raw, str) else bool(root_raw)
+        except Exception:  # health: allow BLE001 -- fall back to safe default True
+            pass
+        return True
 
     def _message_mentions_bot(self, data: dict[str, Any]) -> bool:
         bot_ids = self._bot_ids_from_message(data)

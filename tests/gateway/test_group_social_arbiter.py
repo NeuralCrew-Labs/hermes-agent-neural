@@ -297,3 +297,90 @@ async def test_dm_and_commands_bypass_arbiter_completely(tmp_path):
         ) is True
     mock_arb.assert_not_called()
     assert format_group_respond_text([], "", "texto") == "texto"
+
+
+def test_group_social_arbiter_defaults_true_and_respects_opt_out(monkeypatch):
+    from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
+    from gateway.group_social_arbiter import clear_root_defaults_cache
+
+    clear_root_defaults_cache()
+    monkeypatch.delenv("WHATSAPP_GROUP_SOCIAL_ARBITER", raising=False)
+    monkeypatch.setattr(
+        "gateway.group_social_arbiter.load_root_whatsapp_group_defaults",
+        lambda root_home=None: {},
+    )
+    adapter_default = WhatsAppAdapter(PlatformConfig(enabled=True, extra={"group_policy": "open"}))
+    assert adapter_default._whatsapp_group_social_arbiter_enabled() is True
+
+    adapter_opt_out = WhatsAppAdapter(
+        PlatformConfig(enabled=True, extra={"group_policy": "open", "group_social_arbiter": False})
+    )
+    assert adapter_opt_out._whatsapp_group_social_arbiter_enabled() is False
+
+    monkeypatch.setenv("WHATSAPP_GROUP_SOCIAL_ARBITER", "false")
+    assert adapter_default._whatsapp_group_social_arbiter_enabled() is False
+
+
+@pytest.mark.asyncio
+async def test_group_policy_open_admits_new_group_with_default_client_profile(tmp_path):
+    from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
+
+    adapter = WhatsAppAdapter(
+        PlatformConfig(enabled=True, extra={"group_policy": "open", "require_mention": True})
+    )
+    adapter.send = AsyncMock()
+    new_jid = "999888777@g.us"
+    assert adapter._should_process_message({"chatId": new_jid, "isGroup": True, "body": "hola"}) is True
+
+    runner = _make_inbound_runner(adapter, tmp_path)
+    ev = _group_ev("hola gente", chat_id=new_jid, chat_name="Grupo Nuevo", signals={"bot_mentioned": False})
+    with patch(
+        "gateway.group_social_arbiter.arbitrate_group_message",
+        new=AsyncMock(return_value=GroupSocialVerdict(action="OBSERVE_ONLY", confidence=0.9)),
+    ) as mock_arb:
+        proceed = await runner._apply_group_social_arbiter(ev, ev.source, is_internal=False)
+
+    assert proceed is False
+    assert mock_arb.await_args.kwargs["group_profile"] == "client"
+
+
+def test_resolve_group_arbiter_settings_inherits_root_and_allows_profile_override(tmp_path):
+    from gateway.group_social_arbiter import clear_root_defaults_cache, resolve_group_arbiter_settings
+
+    clear_root_defaults_cache()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "platforms:\n"
+        "  whatsapp:\n"
+        "    extra:\n"
+        "      group_social_arbiter: true\n"
+        "      group_admin_ids:\n"
+        "        - admin1@lid\n"
+        "        - admin2@lid\n"
+        "      group_escalation_targets:\n"
+        "        - admin1@lid\n"
+        "      group_policies:\n"
+        "        internal@g.us: internal\n"
+        "        shared@g.us: client\n",
+        encoding="utf-8",
+    )
+
+    inherited = resolve_group_arbiter_settings({}, root_home=tmp_path)
+    assert inherited["group_social_arbiter"] is True
+    assert inherited["group_admin_ids"] == ["admin1@lid", "admin2@lid"]
+    assert inherited["group_escalation_targets"] == ["admin1@lid"]
+    assert inherited["group_policies"] == {"internal@g.us": "internal", "shared@g.us": "client"}
+
+    overridden = resolve_group_arbiter_settings(
+        {
+            "group_social_arbiter": False,
+            "group_admin_ids": ["local_admin@lid"],
+            "group_policies": {"shared@g.us": "multi_agent"},
+        },
+        root_home=tmp_path,
+    )
+    assert overridden["group_social_arbiter"] is False
+    assert overridden["group_admin_ids"] == ["local_admin@lid"]
+    assert overridden["group_escalation_targets"] == ["admin1@lid"]
+    assert overridden["group_policies"] == {"internal@g.us": "internal", "shared@g.us": "multi_agent"}
+    clear_root_defaults_cache()

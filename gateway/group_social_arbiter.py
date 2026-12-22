@@ -61,6 +61,102 @@ _SYSTEM_PROMPT = (
 )
 
 _NON_ACTIONABLE_MEDIA_KINDS = frozenset({"sticker", "reaction"})
+_ROOT_DEFAULTS_LOCK = threading.Lock()
+_ROOT_DEFAULTS_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
+def _clean_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    return [str(item).strip() for item in raw if str(item or "").strip()]
+
+
+def _clean_policy_map(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k).strip(): str(v).strip().lower()
+        for k, v in raw.items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
+
+
+def clear_root_defaults_cache() -> None:
+    """Clear the cached root WhatsApp group defaults (for tests)."""
+    with _ROOT_DEFAULTS_LOCK:
+        _ROOT_DEFAULTS_CACHE.clear()
+
+
+def load_root_whatsapp_group_defaults(root_home: Optional[Path] = None) -> dict[str, Any]:
+    """Load and mtime-cache ``platforms.whatsapp.extra`` group arbiter defaults from root ``config.yaml``."""
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        root = Path(root_home) if root_home is not None else get_default_hermes_root()
+        cfg_path = root / "config.yaml"
+        stat = cfg_path.stat()
+    except OSError:
+        return {}
+
+    cache_key = str(cfg_path)
+    mtime_ns = stat.st_mtime_ns
+    with _ROOT_DEFAULTS_LOCK:
+        cached = _ROOT_DEFAULTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == mtime_ns:
+            return dict(cached[1])
+
+    try:
+        from utils import fast_safe_load
+
+        data = fast_safe_load(cfg_path.read_text(encoding="utf-8"))
+        wa_extra = (
+            ((data or {}).get("platforms") or {}).get("whatsapp") or {}
+        ).get("extra") or {}
+        if not isinstance(wa_extra, dict):
+            wa_extra = {}
+        defaults: dict[str, Any] = {
+            "group_social_arbiter": wa_extra.get("group_social_arbiter"),
+            "group_admin_ids": _clean_str_list(wa_extra.get("group_admin_ids")),
+            "group_escalation_targets": _clean_str_list(wa_extra.get("group_escalation_targets")),
+            "group_policies": _clean_policy_map(wa_extra.get("group_policies")),
+        }
+    except Exception as exc:  # health: allow BLE001 -- fail soft on unreadable/invalid root config
+        logger.debug("load_root_whatsapp_group_defaults skipped for %s: %s", cfg_path, exc)
+        return {}
+
+    with _ROOT_DEFAULTS_LOCK:
+        _ROOT_DEFAULTS_CACHE[cache_key] = (mtime_ns, defaults)
+    return dict(defaults)
+
+
+def resolve_group_arbiter_settings(
+    extra: Optional[dict[str, Any]],
+    *,
+    root_home: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Merge per-profile WhatsApp ``extra`` over inherited root ``config.yaml`` defaults."""
+    local = extra if isinstance(extra, dict) else {}
+    root = load_root_whatsapp_group_defaults(root_home)
+    admin_ids = _clean_str_list(local.get("group_admin_ids")) or list(root.get("group_admin_ids") or ())
+    escalation_targets = (
+        _clean_str_list(local.get("group_escalation_targets"))
+        or list(root.get("group_escalation_targets") or ())
+    )
+    root_policies = _clean_policy_map(root.get("group_policies"))
+    local_policies = _clean_policy_map(local.get("group_policies"))
+    merged_policies = {**root_policies, **local_policies}
+    if "group_social_arbiter" in local and local["group_social_arbiter"] is not None:
+        enabled = local["group_social_arbiter"]
+    elif root.get("group_social_arbiter") is not None:
+        enabled = root["group_social_arbiter"]
+    else:
+        enabled = True
+    return {
+        "group_social_arbiter": enabled,
+        "group_admin_ids": admin_ids,
+        "group_escalation_targets": escalation_targets,
+        "group_policies": merged_policies,
+    }
 
 
 @dataclass(frozen=True)

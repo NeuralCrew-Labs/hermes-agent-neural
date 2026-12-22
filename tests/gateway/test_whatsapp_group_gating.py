@@ -5,10 +5,11 @@ from gateway.config import Platform, PlatformConfig, load_gateway_config
 
 
 def _make_adapter(require_mention=None, mention_patterns=None, free_response_chats=None,
-                  dm_policy=None, allow_from=None, group_policy=None, group_allow_from=None):
+                  dm_policy=None, allow_from=None, group_policy=None, group_allow_from=None,
+                  group_social_arbiter=False):
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 
-    extra = {}
+    extra = {"group_social_arbiter": group_social_arbiter}
     if require_mention is not None:
         extra["require_mention"] = require_mention
     if mention_patterns is not None:

@@ -1442,17 +1442,19 @@ class GatewayInboundMixin(
             classify_sender_role,
             format_group_respond_text,
             is_non_actionable_media_only,
+            resolve_group_arbiter_settings,
         )
 
         chat_id = str(getattr(source, "chat_id", "") or "")
         chat_name = str(getattr(source, "chat_name", "") or chat_id)
         extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
-        policies = extra.get("group_policies") if isinstance(extra.get("group_policies"), dict) else {}
+        resolved = resolve_group_arbiter_settings(extra)
+        policies = resolved["group_policies"]
         group_profile = str(policies.get(chat_id) or "client").strip().lower()
         if group_profile not in {"client", "internal", "multi_agent"}:
             group_profile = "client"
-        admin_ids = extra.get("group_admin_ids") or ()
-        escalation_targets = extra.get("group_escalation_targets") or ()
+        admin_ids = resolved["group_admin_ids"]
+        escalation_targets = resolved["group_escalation_targets"]
         signals = dict(getattr(event, "_wa_group_signals", None) or {})
         bot_ids = signals.get("bot_ids") or ()
         mentioned_ids = signals.get("mentioned_ids") or ()

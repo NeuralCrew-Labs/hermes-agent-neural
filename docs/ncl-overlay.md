@@ -60,7 +60,7 @@ engine_patches:
       - gateway/platforms/helpers.py
       - gateway/run_inbound.py
       - plugins/platforms/whatsapp/adapter.py
-    summary: "Native gateway group social arbiter (Option C) with passive ring-buffer, anti-loop, ESCALATE_DM, fail-closed mention fallback, and bare-number mention fix."
+    summary: "Native gateway group social arbiter (Option C) enabled opt-out by default with root-to-profile inheritance, group_policy: open conservative client default, passive ring-buffer, anti-loop, ESCALATE_DM, fail-closed mention fallback, and bare-number mention fix."
   - id: whatsapp_bridge_hardening
     env: both
     files:
