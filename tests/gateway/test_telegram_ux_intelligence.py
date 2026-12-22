@@ -171,6 +171,68 @@ def test_t2_explicit_text_batch_delay_not_clamped_to_fast_default():
     assert adapter_human._text_batch_delay_for(split_ev) == 6.0
 
 
+def test_t2_secondary_profile_inherits_root_text_batch_delays(tmp_path, monkeypatch):
+    (tmp_path / "config.yaml").write_text(
+        "platforms:\n"
+        "  telegram:\n"
+        "    extra:\n"
+        "      text_batch_delay_seconds: 4.5\n"
+        "      text_batch_split_delay_seconds: 6.0\n",
+        encoding="utf-8",
+    )
+    roshi_home = tmp_path / "profiles" / "roshi"
+    roshi_home.mkdir(parents=True)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: roshi_home)
+
+    adapter = _tg_adapter({})
+    assert adapter._text_batch_delay_explicit is True
+    assert adapter._text_batch_delay_seconds == 4.5
+    assert adapter._text_batch_split_delay_seconds == 6.0
+    short_ev = _tg_event("hola")
+    short_ev._last_chunk_len = 4
+    assert adapter._text_batch_delay_for(short_ev) == 4.5
+
+
+def test_t2_secondary_profile_explicit_override_beats_root_batch_delays(tmp_path, monkeypatch):
+    (tmp_path / "config.yaml").write_text(
+        "platforms:\n"
+        "  telegram:\n"
+        "    extra:\n"
+        "      text_batch_delay_seconds: 4.5\n"
+        "      text_batch_split_delay_seconds: 6.0\n",
+        encoding="utf-8",
+    )
+    roshi_home = tmp_path / "profiles" / "roshi"
+    roshi_home.mkdir(parents=True)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: roshi_home)
+
+    adapter = _tg_adapter({"text_batch_delay_seconds": 3.0})
+    assert adapter._text_batch_delay_explicit is True
+    assert adapter._text_batch_delay_seconds == 3.0
+    assert adapter._text_batch_split_delay_seconds == 6.0
+
+
+def test_t2_root_profile_empty_extra_keeps_legacy_fast_clamp(tmp_path, monkeypatch):
+    (tmp_path / "config.yaml").write_text(
+        "platforms:\n"
+        "  telegram:\n"
+        "    extra:\n"
+        "      text_batch_delay_seconds: 4.5\n"
+        "      text_batch_split_delay_seconds: 6.0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+
+    adapter = _tg_adapter({})
+    assert adapter._text_batch_delay_explicit is False
+    short_ev = _tg_event("hola")
+    short_ev._last_chunk_len = 4
+    assert adapter._text_batch_delay_for(short_ev) == adapter._TEXT_BATCH_FAST_DELAY_S
+
+
 def test_t2_merge_batched_event_populates_batch_items():
     pending = {}
     ev1 = _tg_event("foto 1", msg_type=MessageType.PHOTO)

@@ -409,6 +409,37 @@ class _PollingStallError(RuntimeError):
     """
 
 
+def _load_root_telegram_batch_defaults(root_home: Optional[Any] = None) -> dict[str, Any]:
+    """Read ``platforms.telegram.extra`` text-batch delays from root ``config.yaml`` for secondary profiles."""
+    from pathlib import Path
+
+    try:
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+        from utils import fast_safe_load
+
+        root = Path(root_home) if root_home is not None else get_default_hermes_root()
+        if root_home is None and get_hermes_home().resolve(strict=False) == root.resolve(strict=False):
+            return {}
+        cfg_path = root / "config.yaml"
+        if not cfg_path.is_file():
+            return {}
+        data = fast_safe_load(cfg_path.read_text(encoding="utf-8"))
+        tg_extra = (
+            ((data or {}).get("platforms") or {}).get("telegram") or {}
+        ).get("extra") or {}
+        if not isinstance(tg_extra, dict):
+            return {}
+        defaults: dict[str, Any] = {}
+        for key in ("text_batch_delay_seconds", "text_batch_split_delay_seconds"):
+            val = tg_extra.get(key)
+            if val is not None:
+                defaults[key] = val
+        return defaults
+    except Exception as exc:  # health: allow BLE001 -- fail soft on unreadable/invalid root config
+        logger.debug("_load_root_telegram_batch_defaults skipped: %s", exc)
+        return {}
+
+
 class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
@@ -456,6 +487,24 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     # Cover the observed 1.177 s delivery gap without slowing short tiers.
     _TEXT_BATCH_DEFAULT_DELAY_S = 1.5
     _TEXT_BATCH_DEFAULT_SPLIT_DELAY_S = 2.0
+
+    @staticmethod
+    def _coerce_clamped_float(
+        raw: Any, default: float, *, min_value: Optional[float] = None, max_value: Optional[float] = None,
+    ) -> float:
+        """Parse a float value; non-finite → default; clamp to bounds (safe for asyncio.sleep)."""
+        import math
+        try:
+            value = float(raw) if raw is not None else float(default)
+        except (TypeError, ValueError):
+            value = float(default)
+        if not math.isfinite(value):
+            value = float(default)
+        if min_value is not None:
+            value = max(value, min_value)
+        if max_value is not None:
+            value = min(value, max_value)
+        return value
 
     @staticmethod
     def _env_float_clamped(name: str, default: float, *, min_value: Optional[float] = None, max_value: Optional[float] = None) -> float:
@@ -539,10 +588,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         extra_cfg = getattr(getattr(self, "config", None), "extra", None) or {}
         raw_delay = extra_cfg.get("text_batch_delay_seconds")
         raw_split_delay = extra_cfg.get("text_batch_split_delay_seconds")
+        if raw_delay is None or raw_split_delay is None:
+            root_batch_defaults = _load_root_telegram_batch_defaults()
+            if raw_delay is None and root_batch_defaults.get("text_batch_delay_seconds") is not None:
+                raw_delay = root_batch_defaults["text_batch_delay_seconds"]
+            if raw_split_delay is None and root_batch_defaults.get("text_batch_split_delay_seconds") is not None:
+                raw_split_delay = root_batch_defaults["text_batch_split_delay_seconds"]
         self._text_batch_delay_explicit: bool = raw_delay is not None
         if self._text_batch_delay_explicit:
-            self._text_batch_delay_seconds = self._coerce_float_extra(
-                "text_batch_delay_seconds", self._TEXT_BATCH_DEFAULT_DELAY_S,
+            self._text_batch_delay_seconds = self._coerce_clamped_float(
+                raw_delay, self._TEXT_BATCH_DEFAULT_DELAY_S,
                 min_value=0.08, max_value=20.0,
             )
         else:
@@ -550,8 +605,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 "HERMES_TELEGRAM_TEXT_BATCH_DELAY_SECONDS", self._TEXT_BATCH_DEFAULT_DELAY_S,
                 min_value=0.08, max_value=self._TEXT_BATCH_MAX_DELAY_S)
         if raw_split_delay is not None:
-            self._text_batch_split_delay_seconds = self._coerce_float_extra(
-                "text_batch_split_delay_seconds", max(self._text_batch_delay_seconds, self._TEXT_BATCH_DEFAULT_SPLIT_DELAY_S),
+            self._text_batch_split_delay_seconds = self._coerce_clamped_float(
+                raw_split_delay, max(self._text_batch_delay_seconds, self._TEXT_BATCH_DEFAULT_SPLIT_DELAY_S),
                 min_value=self._text_batch_delay_seconds, max_value=25.0,
             )
         else:
