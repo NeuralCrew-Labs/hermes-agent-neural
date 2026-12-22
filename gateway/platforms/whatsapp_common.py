@@ -225,6 +225,11 @@ class WhatsAppBehaviorMixin(OwnAccessPolicyMixin):
         quoted_participant = self._normalize_whatsapp_id(data.get("quotedParticipant"))
         return bool(quoted_participant) and quoted_participant in self._bot_ids_from_message(data)
 
+    def _whatsapp_group_social_arbiter_enabled(self) -> bool:
+        """True when passive observation + AI group social arbitration is enabled in ``extra``."""
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        return bool(extra.get("group_social_arbiter", False))
+
     def _message_mentions_bot(self, data: dict[str, Any]) -> bool:
         bot_ids = self._bot_ids_from_message(data)
         if not bot_ids:
@@ -234,7 +239,7 @@ class WhatsAppBehaviorMixin(OwnAccessPolicyMixin):
             return True
         lower_body = str(data.get("body") or "").lower()
         return any(
-            bare and (f"@{bare}" in lower_body or bare in lower_body)
+            bare and f"@{bare}" in lower_body
             for bare in (bot_id.split("@", 1)[0].lower() for bot_id in bot_ids)
         )
 
@@ -263,6 +268,8 @@ class WhatsAppBehaviorMixin(OwnAccessPolicyMixin):
             return self._is_dm_intake_allowed(str(data.get("senderId") or data.get("from") or ""))
         if not self._is_group_allowed(chat_id):
             return False
+        if self._whatsapp_group_social_arbiter_enabled():
+            return True
         # Group messages: check mention / free-response settings
         if chat_id in self._whatsapp_free_response_chats() or not self._whatsapp_require_mention():
             return True

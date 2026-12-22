@@ -1514,6 +1514,20 @@ def merge_inbound_batch_event(existing: MessageEvent, incoming: MessageEvent, ap
         if hasattr(existing, "absorb_reply_expected"):
             existing.absorb_reply_expected(incoming)
     existing._last_chunk_len = len(incoming.text or "")  # type: ignore[attr-defined]
+    inc_sig = getattr(incoming, "_wa_group_signals", None)
+    cur_sig = getattr(existing, "_wa_group_signals", None)
+    if isinstance(inc_sig, dict):
+        base = dict(cur_sig) if isinstance(cur_sig, dict) else {}
+        for flag in ("bot_mentioned", "mention_pattern_matched", "spoken_mention", "reply_to_is_own_message"):
+            base[flag] = bool(base.get(flag) or inc_sig.get(flag))
+        for list_key in ("mentioned_ids", "bot_ids"):
+            merged_ids = list(dict.fromkeys([*(base.get(list_key) or ()), *(inc_sig.get(list_key) or ())]))
+            base[list_key] = merged_ids
+        if inc_sig.get("quoted_author_id"):
+            base["quoted_author_id"] = inc_sig["quoted_author_id"]
+        if inc_sig.get("quoted_text"):
+            base["quoted_text"] = inc_sig["quoted_text"]
+        existing._wa_group_signals = base  # type: ignore[attr-defined]
 
 
 async def await_batch_quiet_and_presence(adapter: Any, key: str, current_task: Any) -> bool:

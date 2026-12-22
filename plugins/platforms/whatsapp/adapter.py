@@ -1623,7 +1623,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 metadata["whatsapp_from_owner"] = True
                 if not body.startswith(_OWNER_REPLY_PREFIX):
                     body = f"{_OWNER_REPLY_PREFIX}{body}"
-            return MessageEvent(
+            event = MessageEvent(
                 text=body, message_type=msg_type, source=source, raw_message=data, message_id=data.get("messageId"),
                 media_urls=cached_urls, media_types=media_types, media_text_inlined=media_text_inlined, metadata=metadata,
                 reply_to_message_id=str(raw_reply_id) if raw_reply_id is not None else None,
@@ -1632,6 +1632,23 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 reply_to_is_own_message=self._message_is_reply_to_bot(data) if quoted else False,
                 reply_expected=True if clips else None,  # a spoken wake word addressed the bot
             )
+            if data.get("isGroup"):
+                bot_ids = sorted(self._bot_ids_from_message(data))
+                mentioned_ids = [
+                    nid for c in (data.get("mentionedIds") or [])
+                    if (nid := self._normalize_whatsapp_id(c))
+                ]
+                event._wa_group_signals = {  # type: ignore[attr-defined]
+                    "bot_mentioned": self._message_mentions_bot(data),
+                    "mention_pattern_matched": self._message_matches_mention_patterns(data),
+                    "spoken_mention": bool(clips),
+                    "reply_to_is_own_message": self._message_is_reply_to_bot(data) if quoted else False,
+                    "mentioned_ids": mentioned_ids,
+                    "bot_ids": bot_ids,
+                    "quoted_author_id": (self._normalize_whatsapp_id(data.get("quotedParticipant")) or None) if quoted else None,
+                    "quoted_text": str(data.get("quotedText") or "").strip()[:300],
+                }
+            return event
         except Exception as e:
             print(f"[{self.name}] Error building event: {e}")
             return None

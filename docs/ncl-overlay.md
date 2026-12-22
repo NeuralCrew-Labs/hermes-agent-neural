@@ -52,6 +52,15 @@ engine_patches:
       - gateway/run_housekeeping_disk.py
       - gateway/run.py
     summary: "Hourly in-memory prune of inactive :local: routing entries older than 7 days under SessionStore._lock."
+  - id: group_social_arbiter
+    env: dev
+    files:
+      - gateway/group_social_arbiter.py
+      - gateway/platforms/whatsapp_common.py
+      - gateway/platforms/helpers.py
+      - gateway/run_inbound.py
+      - plugins/platforms/whatsapp/adapter.py
+    summary: "Native gateway group social arbiter (Option C) with passive ring-buffer, anti-loop, ESCALATE_DM, fail-closed mention fallback, and bare-number mention fix."
   - id: whatsapp_bridge_hardening
     env: both
     files:

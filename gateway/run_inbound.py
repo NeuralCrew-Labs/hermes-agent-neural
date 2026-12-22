@@ -230,6 +230,9 @@ class GatewayInboundMixin(
         from gateway.profile_scope_prefetch import prefetched_profile_scopes
         async with prefetched_profile_scopes([self._authorization_home_for_source(source)]):
             if not self._is_user_authorized_for_source(source):
+                if self._allows_passive_group_observation(source):
+                    event._group_member_unlisted = True  # type: ignore[attr-defined]
+                    return event, source, False
                 if source.user_id is None:
                     # No user identity (Telegram service messages, channel forwards, anonymous admin
                     # posts, sender_chat): can't be paired but may be authorized via a chat allowlist.
@@ -1388,6 +1391,159 @@ class GatewayInboundMixin(
             await self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice)
         return True, await admit_message(authority, event)
 
+    def _group_arbiter_adapter(self, source: SessionSource):
+        """Return the WhatsApp adapter when passive group social arbitration is enabled, else None."""
+        if getattr(source, "platform", None) != Platform.WHATSAPP:
+            return None
+        if str(getattr(source, "chat_type", "") or "").strip().lower() not in {"group", "channel", "forum"}:
+            return None
+        adapter = None
+        with suppress(Exception):
+            adapter = self._intake_adapter_for(source)
+        if adapter is None:
+            with suppress(Exception):
+                adapter = self._delivery_adapter_for(source)
+        if adapter is None:
+            return None
+        enabled_fn = getattr(adapter, "_whatsapp_group_social_arbiter_enabled", None)
+        if not (callable(enabled_fn) and enabled_fn()):
+            return None
+        return adapter
+
+    def _allows_passive_group_observation(self, source: SessionSource) -> bool:
+        """True when an unlisted sender speaks inside an explicitly allowed WhatsApp group."""
+        adapter = self._group_arbiter_adapter(source)
+        if adapter is None:
+            return False
+        allowed_fn = getattr(adapter, "_is_group_allowed", None)
+        return bool(callable(allowed_fn) and allowed_fn(str(getattr(source, "chat_id", "") or "")))
+
+    def _get_group_ring_buffer(self):
+        buf = getattr(self, "_group_ring_buffer", None)
+        if buf is None:
+            from gateway.group_social_arbiter import GroupRingBuffer
+            from hermes_constants import get_hermes_home
+            state_path = Path(get_hermes_home()) / "state" / "group_ring_buffer.json"
+            buf = self._group_ring_buffer = GroupRingBuffer(state_path=state_path)
+        return buf
+
+    async def _apply_group_social_arbiter(
+        self, event: MessageEvent, source: SessionSource, is_internal: bool,
+    ) -> bool:
+        """Return True when a group message may open/continue a turn; False when silently observed or escalated."""
+        if is_internal or event.get_command():
+            return True
+        adapter = self._group_arbiter_adapter(source)
+        if adapter is None:
+            return True
+
+        from gateway.group_social_arbiter import (
+            arbitrate_group_message,
+            classify_sender_role,
+            format_group_respond_text,
+            is_non_actionable_media_only,
+        )
+
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        chat_name = str(getattr(source, "chat_name", "") or chat_id)
+        extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
+        policies = extra.get("group_policies") if isinstance(extra.get("group_policies"), dict) else {}
+        group_profile = str(policies.get(chat_id) or "client").strip().lower()
+        if group_profile not in {"client", "internal", "multi_agent"}:
+            group_profile = "client"
+        admin_ids = extra.get("group_admin_ids") or ()
+        escalation_targets = extra.get("group_escalation_targets") or ()
+        signals = dict(getattr(event, "_wa_group_signals", None) or {})
+        bot_ids = signals.get("bot_ids") or ()
+        mentioned_ids = signals.get("mentioned_ids") or ()
+        bot_id_set = {str(b).lower() for b in bot_ids if b}
+        mentioned_other = any(str(m).lower() not in bot_id_set for m in mentioned_ids if m)
+        sender_id = str(getattr(source, "user_id", "") or "")
+        sender_name = str(getattr(source, "user_name", "") or sender_id)
+        sender_role = classify_sender_role(
+            sender_id,
+            is_bot=bool(getattr(source, "is_bot", False)),
+            admin_ids=admin_ids,
+            bot_ids=bot_ids,
+            bridge_home=getattr(adapter, "_profile_home", None),
+        )
+        raw_text = str(getattr(event, "text", "") or "")
+        media_types = list(getattr(event, "media_types", None) or ())
+        batch_items = list(getattr(event, "_batch_items", None) or ())
+
+        ring = self._get_group_ring_buffer()
+        prior_context = ring.recent(chat_id, limit=12)
+
+        def _record(verdict_label: str) -> None:
+            ring.record(chat_id, {
+                "timestamp": time.time(),
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "sender_role": sender_role,
+                "text": raw_text,
+                "media_types": media_types,
+                "reply_to_author_id": signals.get("quoted_author_id") or "",
+                "reply_to_is_bot": bool(signals.get("reply_to_is_own_message")),
+                "mentioned_other_users": mentioned_other,
+                "verdict": verdict_label,
+            })
+
+        # Bot anti-loop guard (0 LLM)
+        if not ring.check_and_note_bot_hop(chat_id, is_bot=(sender_role == "bot")):
+            _record("OBSERVE_ONLY")
+            logger.info("group_social_arbiter action=OBSERVE_ONLY reason=bot_hop_cap chat=%s", chat_id)
+            return False
+
+        # Non-actionable sticker/reaction/empty fast-path (0 LLM)
+        if is_non_actionable_media_only(raw_text, media_types, signals):
+            _record("OBSERVE_ONLY")
+            logger.info("group_social_arbiter action=OBSERVE_ONLY reason=non_actionable_media chat=%s", chat_id)
+            return False
+
+        verdict = await arbitrate_group_message(
+            chat_id=chat_id,
+            chat_name=chat_name,
+            group_profile=group_profile,
+            sender_id=sender_id,
+            sender_name=sender_name,
+            sender_role=sender_role,
+            text=raw_text,
+            batch_items=batch_items,
+            signals=signals,
+            recent_context=prior_context,
+        )
+        _record(verdict.action)
+        logger.info(
+            "group_social_arbiter action=%s confidence=%.2f fallback=%s profile=%s role=%s chat=%s reason=%s",
+            verdict.action, verdict.confidence, verdict.used_fallback,
+            group_profile, sender_role, chat_id, verdict.reason,
+        )
+        if verdict.action == "OBSERVE_ONLY":
+            return False
+        if verdict.action == "ESCALATE_DM":
+            if ring.should_escalate(chat_id, sender_id) and hasattr(adapter, "send"):
+                summary = verdict.escalation_summary or raw_text[:200]
+                alert = (
+                    f"⚠️ *Aviso silencioso del grupo {chat_name}*\n"
+                    f"• *De:* {sender_name}\n"
+                    f"• *Resumen:* {summary}"
+                )
+                for target in escalation_targets:
+                    target_str = str(target or "").strip()
+                    if not target_str:
+                        continue
+                    try:
+                        await adapter.send(target_str, alert)
+                    except Exception as exc:  # health: allow BLE001 -- escalation DM is best-effort
+                        logger.warning("group_social_arbiter escalation DM failed for %s: %s", target_str, exc)
+            return False
+        if getattr(event, "_group_member_unlisted", False) and group_profile == "client":
+            # Guardrail: unlisted client members only trigger RESPOND when explicitly allowed or admin invokes
+            if not (signals.get("bot_mentioned") or signals.get("mention_pattern_matched") or signals.get("spoken_mention")):
+                return False
+        event.text = format_group_respond_text(prior_context, verdict.posture_note, raw_text)
+        return True
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
         interrupt → get/create session → build context → run agent → return response."""
@@ -1411,6 +1567,9 @@ class GatewayInboundMixin(
         _paused_notice = self._hm_estop_gate(event, source, is_internal)
         if _paused_notice is not None:
             return _paused_notice
+
+        if not await self._apply_group_social_arbiter(event, source, is_internal):
+            return None
 
         _quick_key = self._session_key_for_source(source)
         _answered, _reply = await self._hm_pre_turn_intercepts(event, source, _quick_key, is_internal)
