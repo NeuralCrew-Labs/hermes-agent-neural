@@ -1,7 +1,7 @@
 services:
   hermes:
     build: .
-    image: hermes-agent-hermes:v1.0.0-ncl
+    image: hermes-agent-hermes:v1.0.0-ncl-wa-ux
     container_name: hermes-agent
     ports:
       - "100.73.30.29:9119:9119"
