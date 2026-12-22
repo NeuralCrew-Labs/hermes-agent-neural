@@ -1467,7 +1467,9 @@ class GatewayInboundMixin(
 
         chat_id = str(getattr(source, "chat_id", "") or "")
         thread_id = str(getattr(source, "thread_id", "") or "").strip()
-        buffer_key = f"{chat_id}:t:{thread_id}" if (platform_key == "telegram" and thread_id) else chat_id
+        base_key = f"{chat_id}:t:{thread_id}" if (platform_key == "telegram" and thread_id) else chat_id
+        profile_tag = str(getattr(source, "profile", "") or "").strip()
+        buffer_key = f"{profile_tag}:{base_key}" if (profile_tag and profile_tag not in {"default", "main"}) else base_key
         chat_name = str(getattr(source, "chat_name", "") or chat_id)
         extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
         resolved = resolve_group_arbiter_settings(
@@ -1530,6 +1532,17 @@ class GatewayInboundMixin(
         ):
             _record("OBSERVE_ONLY")
             logger.info("group_social_arbiter action=OBSERVE_ONLY reason=non_actionable_media chat=%s", buffer_key)
+            return False
+
+        # Replies quoting another bot without explicitly addressing this bot (0 LLM)
+        if (
+            signals.get("reply_to_is_other_bot")
+            and not signals.get("bot_mentioned")
+            and not signals.get("mention_pattern_matched")
+            and not signals.get("reply_to_is_own_message")
+        ):
+            _record("OBSERVE_ONLY")
+            logger.info("group_social_arbiter action=OBSERVE_ONLY reason=reply_to_other_bot chat=%s", buffer_key)
             return False
 
         verdict = await arbitrate_group_message(

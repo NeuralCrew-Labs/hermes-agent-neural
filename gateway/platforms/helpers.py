@@ -1524,6 +1524,7 @@ def merge_inbound_batch_event(existing: MessageEvent, incoming: MessageEvent, ap
                 "mention_pattern_matched",
                 "spoken_mention",
                 "reply_to_is_own_message",
+                "reply_to_is_other_bot",
                 "is_free_response",
             ):
                 base[flag] = bool(base.get(flag) or inc_sig.get(flag))

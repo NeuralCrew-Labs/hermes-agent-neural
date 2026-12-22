@@ -429,3 +429,60 @@ async def test_t3_forum_topics_isolate_ring_buffer_and_escalate_dm(tmp_path):
 def test_t3_dice_treated_as_non_actionable_media():
     assert is_non_actionable_media_only("", ["dice"], {}) is True
     assert is_non_actionable_media_only("", ["dice"], {"bot_mentioned": True}) is False
+
+
+@pytest.mark.asyncio
+async def test_t3_reply_to_other_bot_fast_paths_observe_only_without_llm(tmp_path):
+    adapter = _tg_adapter({"group_social_arbiter": True})
+    other_bot = SimpleNamespace(id=8722709840, full_name="Roshi", username="roshincl_bot", is_bot=True)
+    own_bot = SimpleNamespace(id=999000111, full_name="Ragnar", username="ragnar_dev_bot", is_bot=True)
+    human = SimpleNamespace(id=996914419, full_name="Jesús", username="jesusdiaz", is_bot=False)
+
+    sig_other = adapter._telegram_group_signals(_tg_msg("Agrégalo en 2 viñetas", reply_to_message=SimpleNamespace(from_user=other_bot, text="9 am")))
+    sig_own = adapter._telegram_group_signals(_tg_msg("Agrégalo", reply_to_message=SimpleNamespace(from_user=own_bot, text="9 am")))
+    sig_human = adapter._telegram_group_signals(_tg_msg("Agrégalo", reply_to_message=SimpleNamespace(from_user=human, text="9 am")))
+    assert sig_other["reply_to_is_other_bot"] is True
+    assert sig_own["reply_to_is_other_bot"] is False
+    assert sig_human["reply_to_is_other_bot"] is False
+
+    runner = _make_inbound_runner(adapter, tmp_path)
+    ev_silent = _tg_event(
+        "Agrégalo en 2 viñetas",
+        chat_id="-1003847840247",
+        signals={"reply_to_is_other_bot": True, "bot_mentioned": False, "mention_pattern_matched": False, "reply_to_is_own_message": False},
+    )
+    with patch("gateway.group_social_arbiter.arbitrate_group_message", new=AsyncMock()) as mock_arb:
+        assert await runner._apply_group_social_arbiter(ev_silent, ev_silent.source, is_internal=False) is False
+        mock_arb.assert_not_called()
+
+    ev_mentioned = _tg_event(
+        "@ragnar_dev_bot mira esto",
+        chat_id="-1003847840247",
+        signals={"reply_to_is_other_bot": True, "bot_mentioned": True, "mention_pattern_matched": False, "reply_to_is_own_message": False},
+    )
+    with patch(
+        "gateway.group_social_arbiter.arbitrate_group_message",
+        new=AsyncMock(return_value=GroupSocialVerdict(action="RESPOND", confidence=0.9)),
+    ) as mock_arb:
+        assert await runner._apply_group_social_arbiter(ev_mentioned, ev_mentioned.source, is_internal=False) is True
+        mock_arb.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_t3_multiplexed_profiles_isolate_group_ring_buffer_keys(tmp_path):
+    adapter = _tg_adapter({"group_social_arbiter": True})
+    runner = _make_inbound_runner(adapter, tmp_path)
+
+    ev_root = _tg_event("hola equipo", chat_id="-1003847840247", signals={"bot_mentioned": False})
+    ev_roshi = _tg_event("hola equipo", chat_id="-1003847840247", signals={"bot_mentioned": False})
+    ev_roshi.source.profile = "roshi"
+
+    with patch(
+        "gateway.group_social_arbiter.arbitrate_group_message",
+        new=AsyncMock(return_value=GroupSocialVerdict(action="OBSERVE_ONLY", confidence=0.9)),
+    ):
+        assert await runner._apply_group_social_arbiter(ev_root, ev_root.source, is_internal=False) is False
+        assert await runner._apply_group_social_arbiter(ev_roshi, ev_roshi.source, is_internal=False) is False
+
+    assert len(runner._group_ring_buffer.recent("-1003847840247")) == 1
+    assert len(runner._group_ring_buffer.recent("roshi:-1003847840247")) == 1

@@ -5333,6 +5333,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         quoted_user = getattr(reply_to, "from_user", None) if reply_to is not None else None
         quoted_author_id = str(quoted_user.id) if (quoted_user is not None and getattr(quoted_user, "id", None) is not None) else ""
         quoted_text = str(getattr(reply_to, "text", None) or getattr(reply_to, "caption", None) or "")[:300]
+        is_reply_to_own = bool(self._is_reply_to_bot(message))
+        reply_to_is_other_bot = bool(
+            quoted_user is not None
+            and getattr(quoted_user, "is_bot", False)
+            and not is_reply_to_own
+        )
         is_free_response = bool(
             chat_id_str in self._telegram_free_response_chats()
             or self._telegram_is_free_response_topic(message)
@@ -5341,7 +5347,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             "bot_mentioned": bool(self._message_mentions_bot(message)),
             "mention_pattern_matched": bool(self._message_matches_mention_patterns(message)),
             "spoken_mention": False,
-            "reply_to_is_own_message": bool(self._is_reply_to_bot(message)),
+            "reply_to_is_own_message": is_reply_to_own,
+            "reply_to_is_other_bot": reply_to_is_other_bot,
             "mentioned_ids": list(dict.fromkeys(mentioned_ids)),
             "bot_ids": list(dict.fromkeys(bot_ids)),
             "quoted_author_id": quoted_author_id,
