@@ -1,5 +1,12 @@
 # Hermes Project Memory & Session Continuity
 
+## 2026-12-22 — WhatsApp UX (Bloques 1 y 2), Local Session Prune & Governance (DEV)
+- **Bloque 1 (`whatsapp-progress-ux`):** delayed Spanish progress bubble (`15s` normal / `25s` first turn), live-context narrator (`gateway/progress_narrator.py`, `4.5s` timeout code / `5s` config on `NaN-Builders/qwen4-35b-a3b`, fallback `OpenCode-Go/glm-5.3-flash`), edit-in-place final reply (`final_edit_in_place_ok`), reconnect final-edit handoff, and optimized `clarify` wait guard + bubble rotation.
+- **Stale local routing prune (`gateway/run_housekeeping_disk.py`, `gateway/run.py`):** hourly in-memory prune of inactive `:local:` routing entries older than 7 days under `SessionStore._lock` (paired with one-time DEV prune: `gateway_routing` `28,853 -> 1,085`, `sessions.json` `39.75 MB -> 1.21 MB`).
+- **Bloque 2 (`whatsapp-smart-intake-busy`):** unified WhatsApp burst collector (`5.0/6.5/4.0 presence/20.0`, `multimodal_batching: true`, structured `_batch_items[]`), `gateway/whatsapp_intake_arbiter.py` (zero closed keyword tables), `busy_input_mode: smart` (`STEER` mid-flight, `QUICK_REPLY` editing active progress bubble + `("__reset__",)`, `QUEUE`, `ABSORB`), and pre-admission idle analysis in `gateway/run_inbound.py::_hm_admit_to_fifo()`.
+- **Governance:** `.githooks/pre-push` keeps all guard logic intact and clarifies equal Administrator authority for Jonathan Parra (CEO) and Jesús Díaz (CTO).
+- **Verification:** `90/90` + `54/54` tests passed; live arbiter smoke tests `7/7`; live Roshi DM tests verified `whatsapp_idle_batch`, `STEER`, `QUICK_REPLY` bubble rotation, and `final_edit_in_place_ok`.
+
 ## 2026-12-03 — F06 Pre-Lector independent fleet route
 - **Operator authorization**: The inherited-main default was superseded by an independent shared default, NaN-Builders / `deepseek-v4-flash` at `https://api.nan.builders/v1`; a profile route override remains atomic and the shared policy defines no fallback.
 - **Core behavior**: The trusted `auxiliary.<task>` read seam loads only canonical-root `pre-lector-route.yaml` (bounded safe YAML schema, per lookup); selected task routes use native auxiliary dispatch rather than the C03 primary bridge. The bridge remains for an unconfigured compatibility task.

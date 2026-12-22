@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rechaza push directo al tronco. El tronco se toca por merge revisado, no por push.
-# Break-glass: HERMES_BREAK_GLASS=1 git push ... (decide el Administrador, no el agente).
+# Break-glass: HERMES_BREAK_GLASS=1 git push ... (decide el Administrador: Jonathan Parra o Jesús Díaz, no el agente).
 set -euo pipefail
 PROTEGIDAS="main prod-stable"
 while read -r local_ref local_sha remote_ref remote_sha; do
@@ -13,7 +13,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       fi
       echo "pre-push: BLOQUEADO push directo a $rama." >&2
       echo "  Abre una rama y un PR:  git push -u github <tu-rama>" >&2
-      echo "  Si es una emergencia, el Administrador decide con HERMES_BREAK_GLASS=1." >&2
+      echo "  Si es una emergencia, el Administrador (Jonathan Parra o Jesús Díaz) decide con HERMES_BREAK_GLASS=1." >&2
       exit 1
     fi
   done

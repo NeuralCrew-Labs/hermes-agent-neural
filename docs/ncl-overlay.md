@@ -24,6 +24,34 @@ engine_patches:
       - gateway/run_turn_progress.py
       - gateway/run_turn.py
     summary: "Restore is_replace, suppress_replace_updates, _ProgressStatusUpdate, and 20s Spanish heartbeat."
+  - id: whatsapp_progress_ux
+    env: dev
+    files:
+      - gateway/progress_narrator.py
+      - gateway/run_turn_progress.py
+      - gateway/run_turn.py
+      - gateway/run_turn_runner.py
+      - gateway/platforms/base.py
+    summary: "Delayed Spanish progress bubble (15s/25s), live-context qwen4 narrator (4.5s timeout), edit-in-place final reply, and clarify bubble rotation."
+  - id: whatsapp_smart_intake_busy
+    env: dev
+    files:
+      - gateway/whatsapp_intake_arbiter.py
+      - gateway/platforms/base.py
+      - gateway/platforms/helpers.py
+      - gateway/run_busy.py
+      - gateway/run_config_loaders.py
+      - gateway/run_inbound.py
+      - gateway/run_turn.py
+      - gateway/slash_commands.py
+      - plugins/platforms/whatsapp/adapter.py
+    summary: "Unified WhatsApp burst collector (5.0/6.5/4.0 presence/20.0, multimodal, _batch_items[]), busy_input_mode smart arbiter (STEER/QUICK_REPLY+reset/QUEUE/ABSORB), and pre-admission idle burst analysis."
+  - id: stale_local_session_prune
+    env: dev
+    files:
+      - gateway/run_housekeeping_disk.py
+      - gateway/run.py
+    summary: "Hourly in-memory prune of inactive :local: routing entries older than 7 days under SessionStore._lock."
   - id: whatsapp_bridge_hardening
     env: both
     files:
