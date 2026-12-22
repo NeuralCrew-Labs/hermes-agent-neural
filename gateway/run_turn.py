@@ -187,7 +187,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return None
         history, message_text = prepared.history, prepared.message_text
         _batch_items = getattr(event, "_batch_items", None)
-        if getattr(source, "platform", None) == Platform.WHATSAPP and isinstance(_batch_items, list) and len(_batch_items) >= 2:
+        if (
+            getattr(source, "platform", None) in {Platform.WHATSAPP, Platform.TELEGRAM}
+            and isinstance(_batch_items, list)
+            and len(_batch_items) >= 2
+        ):
             from gateway.whatsapp_intake_arbiter import analyze_idle_batch, format_idle_batch_annotation
             _idle_verdict = await analyze_idle_batch(
                 _batch_items, chat_type=str(getattr(source, "chat_type", "dm") or "dm")

@@ -62,6 +62,17 @@ engine_patches:
       - gateway/run_inbound.py
       - plugins/platforms/whatsapp/adapter.py
     summary: "Native gateway group social arbiter (Option C) enabled opt-out by default with root-to-profile inheritance, group_policy: open conservative client default, passive ring-buffer, anti-loop, ESCALATE_DM, fail-closed mention fallback, and bare-number mention fix."
+  - id: telegram_ux_intelligence
+    env: dev
+    files:
+      - gateway/group_social_arbiter.py
+      - gateway/platforms/helpers.py
+      - gateway/run_busy.py
+      - gateway/run_inbound.py
+      - gateway/run_turn.py
+      - plugins/platforms/telegram/adapter.py
+      - plugins/platforms/telegram/telegram_batching.py
+    summary: "Telegram adaptation of Bloques 1-3: delayed Spanish progress bubble with finalize=True edit-in-place and overflow split, explicit human burst delay without presence, smart busy intake (skipping legacy grace queue), topic-isolated GroupRingBuffer, and free_response_chats bypass for ingest groups."
   - id: whatsapp_bridge_hardening
     env: both
     files:

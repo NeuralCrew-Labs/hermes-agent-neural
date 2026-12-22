@@ -971,22 +971,37 @@ class GatewayBusySessionMixin:
         self, event: MessageEvent, source: SessionSource, adapter: Any, ctx: Any, reply_text: str,
     ) -> None:
         """Edit the active unexpired progress bubble in place + emit reset, else send directly."""
-        formatted = adapter.format_message(reply_text) if hasattr(adapter, "format_message") else reply_text
+        is_telegram = getattr(source, "platform", None) == Platform.TELEGRAM
+        payload_text = (
+            reply_text
+            if is_telegram
+            else (adapter.format_message(reply_text) if hasattr(adapter, "format_message") else reply_text)
+        )
         bubble_id = getattr(ctx, "_progress_bubble_msg_id", None) if ctx is not None else None
         bubble_expired = bool(getattr(ctx, "_progress_bubble_expired", False)) if ctx is not None else True
         bubble_created = getattr(ctx, "_progress_bubble_created_at", None) if ctx is not None else None
         bubble_age = (time.monotonic() - float(bubble_created)) if bubble_created is not None else 0.0
+        max_age = float(getattr(ctx, "progress_edit_max_age_seconds", 840.0) or 840.0) if ctx is not None else 840.0
         edited = False
-        if bubble_id and not bubble_expired and bubble_age < 840.0 and hasattr(adapter, "edit_message"):
+        if bubble_id and not bubble_expired and bubble_age < max_age and hasattr(adapter, "edit_message"):
             try:
-                res = await adapter.edit_message(
-                    chat_id=source.chat_id, message_id=str(bubble_id), content=formatted,
-                )
+                if is_telegram:
+                    res = await adapter.edit_message(
+                        chat_id=source.chat_id,
+                        message_id=str(bubble_id),
+                        content=payload_text,
+                        finalize=True,
+                        metadata=getattr(event, "metadata", None),
+                    )
+                else:
+                    res = await adapter.edit_message(
+                        chat_id=source.chat_id, message_id=str(bubble_id), content=payload_text,
+                    )
                 edited = bool(getattr(res, "success", False))
             except Exception as exc:  # health: allow BLE001 -- fall back to direct send
                 logger.debug("quick_reply bubble edit failed for %s: %s", source.chat_id, exc)
         if not edited:
-            await self._send_busy_reply(event, adapter, formatted)
+            await self._send_busy_reply(event, adapter, payload_text)
         if ctx is not None:
             ctx._progress_bubble_msg_id = None
             ctx._progress_bubble_created_at = None
@@ -1126,7 +1141,7 @@ class GatewayBusySessionMixin:
         running_agent = _busy_state.turn.agent if _busy_state else None
         if (
             effective_mode == "smart"
-            and getattr(event.source, "platform", None) == Platform.WHATSAPP
+            and getattr(event.source, "platform", None) in {Platform.WHATSAPP, Platform.TELEGRAM}
             and running_agent is not None
             and running_agent is not _AGENT_PENDING_SENTINEL
         ):

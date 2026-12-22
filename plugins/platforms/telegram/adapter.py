@@ -536,12 +536,28 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self._committed_flush_tasks: dict[tuple[str, str], asyncio.Task] = {}
         # Aggregate client-side splits of long messages into one MessageEvent; bounds are conservative
         # for Telegram's ~1 edit/s flood envelope.
-        self._text_batch_delay_seconds = self._env_float_clamped(
-            "HERMES_TELEGRAM_TEXT_BATCH_DELAY_SECONDS", self._TEXT_BATCH_DEFAULT_DELAY_S,
-            min_value=0.08, max_value=self._TEXT_BATCH_MAX_DELAY_S)
-        self._text_batch_split_delay_seconds = self._env_float_clamped(
-            "HERMES_TELEGRAM_TEXT_BATCH_SPLIT_DELAY_SECONDS", self._TEXT_BATCH_DEFAULT_SPLIT_DELAY_S,
-            min_value=self._text_batch_delay_seconds, max_value=self._TEXT_BATCH_MAX_SPLIT_DELAY_S)
+        extra_cfg = getattr(getattr(self, "config", None), "extra", None) or {}
+        raw_delay = extra_cfg.get("text_batch_delay_seconds")
+        raw_split_delay = extra_cfg.get("text_batch_split_delay_seconds")
+        self._text_batch_delay_explicit: bool = raw_delay is not None
+        if self._text_batch_delay_explicit:
+            self._text_batch_delay_seconds = self._coerce_float_extra(
+                "text_batch_delay_seconds", self._TEXT_BATCH_DEFAULT_DELAY_S,
+                min_value=0.08, max_value=20.0,
+            )
+        else:
+            self._text_batch_delay_seconds = self._env_float_clamped(
+                "HERMES_TELEGRAM_TEXT_BATCH_DELAY_SECONDS", self._TEXT_BATCH_DEFAULT_DELAY_S,
+                min_value=0.08, max_value=self._TEXT_BATCH_MAX_DELAY_S)
+        if raw_split_delay is not None:
+            self._text_batch_split_delay_seconds = self._coerce_float_extra(
+                "text_batch_split_delay_seconds", max(self._text_batch_delay_seconds, self._TEXT_BATCH_DEFAULT_SPLIT_DELAY_S),
+                min_value=self._text_batch_delay_seconds, max_value=25.0,
+            )
+        else:
+            self._text_batch_split_delay_seconds = self._env_float_clamped(
+                "HERMES_TELEGRAM_TEXT_BATCH_SPLIT_DELAY_SECONDS", self._TEXT_BATCH_DEFAULT_SPLIT_DELAY_S,
+                min_value=self._text_batch_delay_seconds, max_value=max(self._TEXT_BATCH_MAX_SPLIT_DELAY_S, self._text_batch_delay_seconds))
         self._drop_delayed_deliveries = False
         # Held across disconnect: PTB advances the offset before our drop-guard runs, so Telegram won't
         # redeliver — dropping is permanent loss (see _hold_inbound_event).
@@ -5217,6 +5233,67 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Return whether group chats should require an explicit bot trigger."""
         return self._extra_bool("require_mention", "TELEGRAM_REQUIRE_MENTION", "false")
 
+    def _telegram_group_social_arbiter_enabled(self) -> bool:
+        """True when Telegram passive group observation + AI social arbitration is enabled."""
+        from gateway.group_social_arbiter import is_group_social_arbiter_enabled
+
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        return is_group_social_arbiter_enabled(
+            extra,
+            env_value=_get_scoped_secret("TELEGRAM_GROUP_SOCIAL_ARBITER") if "_get_scoped_secret" in globals() else os.getenv("TELEGRAM_GROUP_SOCIAL_ARBITER"),
+            platform_key="telegram",
+            default=False,
+        )
+
+    def _telegram_group_signals(self, message: Message) -> dict[str, Any]:
+        """Extract ephemeral group arbitration signals from a Telegram message (never stored in metadata)."""
+        chat_id_str = self._chat_id_str(message)
+        bot_ids: list[str] = []
+        bot_obj = getattr(self, "_bot", None)
+        bot_id = getattr(bot_obj, "id", None)
+        if bot_id is not None:
+            bot_ids.append(str(bot_id))
+        bot_username = str(getattr(self, "_bot_username", None) or getattr(bot_obj, "username", None) or "").strip().lower()
+        if bot_username:
+            bot_ids.append(bot_username)
+        mentioned_ids: list[str] = []
+        for field_text, field_entities in (
+            (getattr(message, "text", None) or "", getattr(message, "entities", None) or ()),
+            (getattr(message, "caption", None) or "", getattr(message, "caption_entities", None) or ()),
+        ):
+            for ent in field_entities:
+                etype = str(getattr(ent, "type", "")).split(".")[-1].lower()
+                if etype == "text_mention":
+                    u = getattr(ent, "user", None)
+                    if u is not None and getattr(u, "id", None) is not None:
+                        mentioned_ids.append(str(u.id))
+                elif etype == "mention":
+                    off = int(getattr(ent, "offset", -1))
+                    length = int(getattr(ent, "length", 0))
+                    if off >= 0 and length > 0:
+                        handle = field_text[off:off + length].lstrip("@").strip().lower()
+                        if handle:
+                            mentioned_ids.append(handle)
+        reply_to = getattr(message, "reply_to_message", None)
+        quoted_user = getattr(reply_to, "from_user", None) if reply_to is not None else None
+        quoted_author_id = str(quoted_user.id) if (quoted_user is not None and getattr(quoted_user, "id", None) is not None) else ""
+        quoted_text = str(getattr(reply_to, "text", None) or getattr(reply_to, "caption", None) or "")[:300]
+        is_free_response = bool(
+            chat_id_str in self._telegram_free_response_chats()
+            or self._telegram_is_free_response_topic(message)
+        )
+        return {
+            "bot_mentioned": bool(self._message_mentions_bot(message)),
+            "mention_pattern_matched": bool(self._message_matches_mention_patterns(message)),
+            "spoken_mention": False,
+            "reply_to_is_own_message": bool(self._is_reply_to_bot(message)),
+            "mentioned_ids": list(dict.fromkeys(mentioned_ids)),
+            "bot_ids": list(dict.fromkeys(bot_ids)),
+            "quoted_author_id": quoted_author_id,
+            "quoted_text": quoted_text,
+            "is_free_response": is_free_response,
+        }
+
     def _telegram_observe_unmentioned_group_messages(self) -> bool:
         """Store skipped unmentioned group messages as context (observe chatter, dispatch only when addressed)."""
         return self._extra_bool(
@@ -5828,6 +5905,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return False
         if chat_id_str in self._telegram_free_response_chats() or self._telegram_is_free_response_topic(message):
             return True
+        if self._telegram_group_social_arbiter_enabled() and not self._telegram_observe_unmentioned_group_messages():
+            return True
         if not self._telegram_require_mention() or self._is_reply_to_bot(message):
             return True
         if self._message_mentions_bot(message):  # guest-mode group mentions already returned above
@@ -6016,6 +6095,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         total_len = len(getattr(pending, "text", "") or "") if pending else 0
         if last_len >= self._SPLIT_THRESHOLD:
             return self._text_batch_split_delay_seconds
+        if getattr(self, "_text_batch_delay_explicit", False):
+            return self._text_batch_delay_seconds
         if total_len <= self._TEXT_BATCH_FAST_LEN:
             return min(self._text_batch_delay_seconds, self._TEXT_BATCH_FAST_DELAY_S)
         if total_len <= self._TEXT_BATCH_SHORT_LEN:
@@ -6467,13 +6548,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         from plugins.platforms.telegram.telegram_context import group_identity_prompt, group_reply_expected
         _chat_id_str = str(chat.id)
         channel_prompt = resolve_channel_prompt(self.config.extra, thread_id_str or _chat_id_str, _chat_id_str if thread_id_str else None)
-        return MessageEvent(
+        event = MessageEvent(
             text=expand_link_entities(message), message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.message_id), platform_update_id=update_id,
             user_id=source.user_id, user_name=source.user_name,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, auto_skill=topic_skill,
             channel_prompt=group_identity_prompt(self, message, channel_prompt), reply_expected=group_reply_expected(self, message, chat_type),
             edit_revision=self._edit_revision(message, update_id), timestamp=message.date)
+        if self._is_group_chat(message):
+            event._group_signals = self._telegram_group_signals(message)  # type: ignore[attr-defined]
+        return event
 
     @staticmethod
     def _edit_revision(message, update_id: Optional[int]) -> Optional[str]:

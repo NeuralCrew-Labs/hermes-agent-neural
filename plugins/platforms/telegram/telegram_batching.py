@@ -3,7 +3,7 @@
 from typing import Any, Optional
 
 from gateway.platforms.event import MessageEvent
-from gateway.platforms.helpers import caption_is_command
+from gateway.platforms.helpers import build_batch_item, caption_is_command
 from plugins.platforms.telegram.telegram_media_group import CAPTION_TEXT_ATTR, caption_text, item_notes
 
 
@@ -68,8 +68,16 @@ def merge_batched_event(pending: dict, key: str, event: MessageEvent, *, merge_c
         lane = key
     key, existing = lane, pending.get(lane)
     if existing is None:
+        existing_items = getattr(event, "_batch_items", None)
+        if not isinstance(existing_items, list):
+            event._batch_items = [build_batch_item(event)]  # type: ignore[attr-defined]
         pending[key] = event
         return key
+    items = getattr(existing, "_batch_items", None)
+    if not isinstance(items, list):
+        items = [build_batch_item(existing)]
+        existing._batch_items = items  # type: ignore[attr-defined]
+    items.append(build_batch_item(event))
     existing.absorb_reply_expected(event)
     existing.media_text_inlined = pad_inline_flags(existing) + pad_inline_flags(event)
     existing.extend_media(event)

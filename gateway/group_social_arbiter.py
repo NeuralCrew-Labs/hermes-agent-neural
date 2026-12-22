@@ -60,9 +60,9 @@ _SYSTEM_PROMPT = (
     '"escalation_summary": "resumen 1-2 frases para DM admin si ESCALATE_DM, vacío si no"}'
 )
 
-_NON_ACTIONABLE_MEDIA_KINDS = frozenset({"sticker", "reaction"})
+_NON_ACTIONABLE_MEDIA_KINDS = frozenset({"sticker", "reaction", "dice"})
 _ROOT_DEFAULTS_LOCK = threading.Lock()
-_ROOT_DEFAULTS_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+_ROOT_DEFAULTS_CACHE: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
 
 
 def _clean_str_list(raw: Any) -> list[str]:
@@ -87,8 +87,12 @@ def clear_root_defaults_cache() -> None:
         _ROOT_DEFAULTS_CACHE.clear()
 
 
-def load_root_whatsapp_group_defaults(root_home: Optional[Path] = None) -> dict[str, Any]:
-    """Load and mtime-cache ``platforms.whatsapp.extra`` group arbiter defaults from root ``config.yaml``."""
+def load_root_platform_group_defaults(
+    platform_key: str = "whatsapp",
+    root_home: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Load and mtime-cache ``platforms.<platform_key>.extra`` group arbiter defaults from root ``config.yaml``."""
+    plat = str(platform_key or "whatsapp").strip().lower()
     try:
         from hermes_constants import get_default_hermes_root
 
@@ -98,7 +102,7 @@ def load_root_whatsapp_group_defaults(root_home: Optional[Path] = None) -> dict[
     except OSError:
         return {}
 
-    cache_key = str(cfg_path)
+    cache_key = (str(cfg_path), plat)
     mtime_ns = stat.st_mtime_ns
     with _ROOT_DEFAULTS_LOCK:
         cached = _ROOT_DEFAULTS_CACHE.get(cache_key)
@@ -109,19 +113,19 @@ def load_root_whatsapp_group_defaults(root_home: Optional[Path] = None) -> dict[
         from utils import fast_safe_load
 
         data = fast_safe_load(cfg_path.read_text(encoding="utf-8"))
-        wa_extra = (
-            ((data or {}).get("platforms") or {}).get("whatsapp") or {}
+        plat_extra = (
+            ((data or {}).get("platforms") or {}).get(plat) or {}
         ).get("extra") or {}
-        if not isinstance(wa_extra, dict):
-            wa_extra = {}
+        if not isinstance(plat_extra, dict):
+            plat_extra = {}
         defaults: dict[str, Any] = {
-            "group_social_arbiter": wa_extra.get("group_social_arbiter"),
-            "group_admin_ids": _clean_str_list(wa_extra.get("group_admin_ids")),
-            "group_escalation_targets": _clean_str_list(wa_extra.get("group_escalation_targets")),
-            "group_policies": _clean_policy_map(wa_extra.get("group_policies")),
+            "group_social_arbiter": plat_extra.get("group_social_arbiter"),
+            "group_admin_ids": _clean_str_list(plat_extra.get("group_admin_ids")),
+            "group_escalation_targets": _clean_str_list(plat_extra.get("group_escalation_targets")),
+            "group_policies": _clean_policy_map(plat_extra.get("group_policies")),
         }
     except Exception as exc:  # health: allow BLE001 -- fail soft on unreadable/invalid root config
-        logger.debug("load_root_whatsapp_group_defaults skipped for %s: %s", cfg_path, exc)
+        logger.debug("load_root_platform_group_defaults(%s) skipped for %s: %s", plat, cfg_path, exc)
         return {}
 
     with _ROOT_DEFAULTS_LOCK:
@@ -129,14 +133,25 @@ def load_root_whatsapp_group_defaults(root_home: Optional[Path] = None) -> dict[
     return dict(defaults)
 
 
+def load_root_whatsapp_group_defaults(
+    root_home: Optional[Path] = None,
+    *,
+    platform_key: str = "whatsapp",
+) -> dict[str, Any]:
+    """Backward-compatible alias for :func:`load_root_platform_group_defaults`."""
+    return load_root_platform_group_defaults(platform_key, root_home)
+
+
 def resolve_group_arbiter_settings(
     extra: Optional[dict[str, Any]],
     *,
     root_home: Optional[Path] = None,
+    platform_key: str = "whatsapp",
+    default: bool = True,
 ) -> dict[str, Any]:
-    """Merge per-profile WhatsApp ``extra`` over inherited root ``config.yaml`` defaults."""
+    """Merge per-profile platform ``extra`` over inherited root ``config.yaml`` defaults."""
     local = extra if isinstance(extra, dict) else {}
-    root = load_root_whatsapp_group_defaults(root_home)
+    root = load_root_whatsapp_group_defaults(root_home, platform_key=platform_key)
     admin_ids = _clean_str_list(local.get("group_admin_ids")) or list(root.get("group_admin_ids") or ())
     escalation_targets = (
         _clean_str_list(local.get("group_escalation_targets"))
@@ -150,7 +165,7 @@ def resolve_group_arbiter_settings(
     elif root.get("group_social_arbiter") is not None:
         enabled = root["group_social_arbiter"]
     else:
-        enabled = True
+        enabled = default
     return {
         "group_social_arbiter": enabled,
         "group_admin_ids": admin_ids,
@@ -167,8 +182,10 @@ def is_group_social_arbiter_enabled(
     *,
     env_value: Optional[str] = None,
     root_home: Optional[Path] = None,
+    platform_key: str = "whatsapp",
+    default: bool = True,
 ) -> bool:
-    """Single source of truth: explicit ``extra`` -> scoped env -> root config -> default ``True``."""
+    """Single source of truth: explicit ``extra`` -> scoped env -> root config -> ``default``."""
     local = extra if isinstance(extra, dict) else {}
     if local.get("group_social_arbiter") is not None:
         raw = local["group_social_arbiter"]
@@ -176,12 +193,12 @@ def is_group_social_arbiter_enabled(
     if env_value is not None and str(env_value).strip() != "":
         return str(env_value).strip().lower() in _TRUTHY_FLAGS
     try:
-        root_raw = load_root_whatsapp_group_defaults(root_home).get("group_social_arbiter")
+        root_raw = load_root_whatsapp_group_defaults(root_home, platform_key=platform_key).get("group_social_arbiter")
         if root_raw is not None:
             return root_raw.strip().lower() in _TRUTHY_FLAGS if isinstance(root_raw, str) else bool(root_raw)
-    except Exception:  # health: allow BLE001 -- fall back to safe default True
+    except Exception:  # health: allow BLE001 -- fall back to caller default
         pass
-    return True
+    return bool(default)
 
 
 @dataclass(frozen=True)

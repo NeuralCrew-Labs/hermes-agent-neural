@@ -21,6 +21,8 @@ from pathlib import Path
 
 from agent.i18n import t
 from gateway.config import Platform
+
+_SMART_INTAKE_PLATFORMS = frozenset({Platform.WHATSAPP, Platform.TELEGRAM})
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_busy import approval_input_words
@@ -832,7 +834,7 @@ class GatewayInboundMixin(
                 or (event.message_type == MessageType.TEXT and mode not in {"steer", "smart"} and not superseded
                     and self._effective_busy_text_mode(source) == "queue")):
             return False
-        if mode == "smart" and not superseded and getattr(source, "platform", None) == Platform.WHATSAPP:
+        if mode == "smart" and not superseded and getattr(source, "platform", None) in _SMART_INTAKE_PLATFORMS:
             return await self._handle_whatsapp_smart_busy(event, source, _quick_key, adapter, state, running_agent)
         outcome = await self._resolve_busy_steer_or_redirect(event, _quick_key, mode, running_agent)
         note_busy_outcome(event, outcome)
@@ -858,7 +860,7 @@ class GatewayInboundMixin(
 
         effective_busy_input_mode = ("interrupt" if self._clarify_takeover(event, _quick_key)
                                      else self._effective_busy_input_mode(source))
-        if self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):
+        if effective_busy_input_mode != "smart" and self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):
             return None
 
         _ra_state = self._peek_session_state(_quick_key)
@@ -889,7 +891,7 @@ class GatewayInboundMixin(
         if effective_busy_input_mode == "steer":
             self._hm_busy_steer(event, running_agent, _quick_key)
             return None
-        if effective_busy_input_mode == "smart" and getattr(source, "platform", None) == Platform.WHATSAPP:
+        if effective_busy_input_mode == "smart" and getattr(source, "platform", None) in _SMART_INTAKE_PLATFORMS:
             adapter = self._delivery_adapter_for(source)
             if adapter is not None:
                 consumed = await self._handle_whatsapp_smart_busy(
@@ -1338,8 +1340,8 @@ class GatewayInboundMixin(
         return False, None
 
     async def _apply_whatsapp_idle_batch_analysis(self, event: MessageEvent, source: SessionSource) -> None:
-        """Analyze a multi-bubble WhatsApp idle burst before authority serialization drops ``_batch_items``."""
-        if getattr(source, "platform", None) != Platform.WHATSAPP:
+        """Analyze a multi-bubble idle burst (WhatsApp/Telegram) before authority serialization drops ``_batch_items``."""
+        if getattr(source, "platform", None) not in _SMART_INTAKE_PLATFORMS:
             return
         batch_items = getattr(event, "_batch_items", None)
         if not isinstance(batch_items, list) or len(batch_items) < 2:
@@ -1392,8 +1394,9 @@ class GatewayInboundMixin(
         return True, await admit_message(authority, event)
 
     def _group_arbiter_adapter(self, source: SessionSource):
-        """Return the WhatsApp adapter when passive group social arbitration is enabled, else None."""
-        if getattr(source, "platform", None) != Platform.WHATSAPP:
+        """Return the platform adapter when passive group social arbitration is enabled, else None."""
+        platform = getattr(source, "platform", None)
+        if platform not in _SMART_INTAKE_PLATFORMS:
             return None
         if str(getattr(source, "chat_type", "") or "").strip().lower() not in {"group", "channel", "forum"}:
             return None
@@ -1405,7 +1408,12 @@ class GatewayInboundMixin(
                 adapter = self._delivery_adapter_for(source)
         if adapter is None:
             return None
-        enabled_fn = getattr(adapter, "_whatsapp_group_social_arbiter_enabled", None)
+        flag_method = (
+            "_telegram_group_social_arbiter_enabled"
+            if platform == Platform.TELEGRAM
+            else "_whatsapp_group_social_arbiter_enabled"
+        )
+        enabled_fn = getattr(adapter, flag_method, None)
         if not (callable(enabled_fn) and enabled_fn()):
             return None
         return adapter
@@ -1447,17 +1455,32 @@ class GatewayInboundMixin(
             resolve_group_arbiter_settings,
         )
 
+        platform = getattr(source, "platform", None)
+        platform_key = "telegram" if platform == Platform.TELEGRAM else "whatsapp"
+        signals = dict(
+            getattr(event, "_group_signals", None)
+            or getattr(event, "_wa_group_signals", None)
+            or {}
+        )
+        if signals.get("is_free_response"):
+            return True
+
         chat_id = str(getattr(source, "chat_id", "") or "")
+        thread_id = str(getattr(source, "thread_id", "") or "").strip()
+        buffer_key = f"{chat_id}:t:{thread_id}" if (platform_key == "telegram" and thread_id) else chat_id
         chat_name = str(getattr(source, "chat_name", "") or chat_id)
         extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
-        resolved = resolve_group_arbiter_settings(extra)
+        resolved = resolve_group_arbiter_settings(
+            extra,
+            platform_key=platform_key,
+            default=(platform_key != "telegram"),
+        )
         policies = resolved["group_policies"]
         group_profile = str(policies.get(chat_id) or "client").strip().lower()
         if group_profile not in {"client", "internal", "multi_agent"}:
             group_profile = "client"
         admin_ids = resolved["group_admin_ids"]
         escalation_targets = resolved["group_escalation_targets"]
-        signals = dict(getattr(event, "_wa_group_signals", None) or {})
         bot_ids = signals.get("bot_ids") or ()
         mentioned_ids = signals.get("mentioned_ids") or ()
         bot_id_set = {str(b).lower() for b in bot_ids if b}
@@ -1476,10 +1499,10 @@ class GatewayInboundMixin(
         batch_items = list(getattr(event, "_batch_items", None) or ())
 
         ring = self._get_group_ring_buffer()
-        prior_context = ring.recent(chat_id, limit=12)
+        prior_context = ring.recent(buffer_key, limit=12)
 
         def _record(verdict_label: str) -> None:
-            ring.record(chat_id, {
+            ring.record(buffer_key, {
                 "timestamp": time.time(),
                 "sender_id": sender_id,
                 "sender_name": sender_name,
@@ -1493,12 +1516,12 @@ class GatewayInboundMixin(
             })
 
         # Bot anti-loop guard (0 LLM)
-        if not ring.check_and_note_bot_hop(chat_id, is_bot=(sender_role == "bot")):
+        if not ring.check_and_note_bot_hop(buffer_key, is_bot=(sender_role == "bot")):
             _record("OBSERVE_ONLY")
-            logger.info("group_social_arbiter action=OBSERVE_ONLY reason=bot_hop_cap chat=%s", chat_id)
+            logger.info("group_social_arbiter action=OBSERVE_ONLY reason=bot_hop_cap chat=%s", buffer_key)
             return False
 
-        # Non-actionable sticker/reaction/empty fast-path (0 LLM)
+        # Non-actionable sticker/reaction/dice/empty fast-path (0 LLM)
         if is_non_actionable_media_only(
             raw_text,
             media_types,
@@ -1506,7 +1529,7 @@ class GatewayInboundMixin(
             message_type=getattr(event, "message_type", None),
         ):
             _record("OBSERVE_ONLY")
-            logger.info("group_social_arbiter action=OBSERVE_ONLY reason=non_actionable_media chat=%s", chat_id)
+            logger.info("group_social_arbiter action=OBSERVE_ONLY reason=non_actionable_media chat=%s", buffer_key)
             return False
 
         verdict = await arbitrate_group_message(
@@ -1525,12 +1548,12 @@ class GatewayInboundMixin(
         logger.info(
             "group_social_arbiter action=%s confidence=%.2f fallback=%s profile=%s role=%s chat=%s reason=%s",
             verdict.action, verdict.confidence, verdict.used_fallback,
-            group_profile, sender_role, chat_id, verdict.reason,
+            group_profile, sender_role, buffer_key, verdict.reason,
         )
         if verdict.action == "OBSERVE_ONLY":
             return False
         if verdict.action == "ESCALATE_DM":
-            if ring.should_escalate(chat_id, sender_id) and hasattr(adapter, "send"):
+            if ring.should_escalate(buffer_key, sender_id) and hasattr(adapter, "send"):
                 summary = verdict.escalation_summary or raw_text[:200]
                 alert = (
                     f"⚠️ *Aviso silencioso del grupo {chat_name}*\n"
