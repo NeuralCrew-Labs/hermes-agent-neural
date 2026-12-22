@@ -292,12 +292,22 @@ def typing_metadata_for_turn(adapter: Any, chat_id: Any, anchor: Any, metadata: 
 
 def typing_refresh_wanted(adapter: Any, event: MessageEvent) -> bool:
     """Whether this turn should show a typing indicator at all: False when the adapter has it
-    disabled, when the event is a scheduled heartbeat (proactive work has nothing to say yet), and
-    when the authorization gate the message handler runs will drop the message (#149024)."""
+    disabled, when the event is a scheduled heartbeat (proactive work has nothing to say yet), when
+    it is passive unmentioned group chatter, and when the authorization gate will drop the message."""
     if not getattr(getattr(adapter, "config", None), "typing_indicator", True):
         return False
     if getattr(event, "_heartbeat_session_id", None):
         return False
+    source = getattr(event, "source", None)
+    if getattr(source, "chat_type", None) in ("group", "channel"):
+        sig = getattr(event, "_group_signals", None) or getattr(event, "_wa_group_signals", None)
+        if isinstance(sig, dict) and not (
+            sig.get("is_free_response")
+            or sig.get("bot_mentioned")
+            or sig.get("mention_pattern_matched")
+            or sig.get("reply_to_is_own_message")
+        ):
+            return False
     return sender_may_see_activity(adapter, event)
 
 

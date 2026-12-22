@@ -486,3 +486,35 @@ async def test_t3_multiplexed_profiles_isolate_group_ring_buffer_keys(tmp_path):
 
     assert len(runner._group_ring_buffer.recent("-1003847840247")) == 1
     assert len(runner._group_ring_buffer.recent("roshi:-1003847840247")) == 1
+
+
+def test_t3_fail_closed_admin_direct_reply_responds_unless_other_mentioned():
+    from gateway.group_social_arbiter import fail_closed_verdict
+
+    assert fail_closed_verdict(
+        {"reply_to_is_own_message": True, "bot_ids": ["8722709840"], "mentioned_ids": []},
+        sender_role="admin",
+    ).action == "RESPOND"
+    assert fail_closed_verdict(
+        {"reply_to_is_own_message": True, "bot_ids": ["8722709840"], "mentioned_ids": ["ragnarbot"]},
+        sender_role="admin",
+    ).action == "OBSERVE_ONLY"
+    assert fail_closed_verdict(
+        {"reply_to_is_own_message": True},
+        sender_role="member",
+    ).action == "OBSERVE_ONLY"
+
+
+def test_t3_typing_refresh_suppressed_for_passive_group_or_other_bot_reply():
+    from gateway.platforms.helpers import typing_refresh_wanted
+
+    adapter = _tg_adapter({"group_social_arbiter": True})
+    ev_other_bot = _tg_event("cita a otro bot", signals={"reply_to_is_other_bot": True, "bot_mentioned": False})
+    ev_passive = _tg_event("charla entre humanos", signals={"bot_mentioned": False})
+    ev_mentioned = _tg_event("@ragnar_dev_bot hola", signals={"bot_mentioned": True})
+    ev_free = _tg_event("https://x.com/test", signals={"is_free_response": True, "bot_mentioned": False})
+
+    assert typing_refresh_wanted(adapter, ev_other_bot) is False
+    assert typing_refresh_wanted(adapter, ev_passive) is False
+    assert typing_refresh_wanted(adapter, ev_mentioned) is True
+    assert typing_refresh_wanted(adapter, ev_free) is True

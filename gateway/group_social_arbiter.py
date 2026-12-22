@@ -425,7 +425,7 @@ def fail_closed_verdict(
     sender_role: str = "member",
     group_profile: str = "client",
 ) -> GroupSocialVerdict:
-    """Fail-closed fallback: respond ONLY on explicit literal bot invocation."""
+    """Fail-closed fallback: respond on explicit literal bot invocation or unredirected admin direct reply."""
     if _has_literal_bot_invocation(signals):
         return GroupSocialVerdict(
             action="RESPOND",
@@ -433,6 +433,21 @@ def fail_closed_verdict(
             reason=f"fail_closed_literal_mention_{group_profile}_{sender_role}",
             used_fallback=True,
         )
+    if sender_role == "admin" and signals.get("reply_to_is_own_message"):
+        bot_ids = {str(b).lower() for b in (signals.get("bot_ids") or ()) if b}
+        bot_bares = {_bare_id(b) for b in bot_ids if _bare_id(b)}
+        mentioned_ids = [str(m) for m in (signals.get("mentioned_ids") or ()) if m]
+        other_mentions = [
+            m for m in mentioned_ids
+            if m.lower() not in bot_ids and _bare_id(m) not in bot_bares
+        ]
+        if not other_mentions:
+            return GroupSocialVerdict(
+                action="RESPOND",
+                confidence=0.6,
+                reason=f"fail_closed_admin_direct_reply_{group_profile}",
+                used_fallback=True,
+            )
     return GroupSocialVerdict(
         action="OBSERVE_ONLY",
         confidence=0.0,
@@ -596,7 +611,7 @@ async def arbitrate_group_message(
                 group_profile=group_profile,
                 timeout_s=effective_timeout,
             ),
-            timeout=effective_timeout + 0.5,
+            timeout=effective_timeout + 5.0,
         )
     except Exception as exc:  # health: allow BLE001 -- fail-closed on timeout/thread error
         logger.debug("group_social_arbiter async fallback used for %s: %s", chat_id, exc)
