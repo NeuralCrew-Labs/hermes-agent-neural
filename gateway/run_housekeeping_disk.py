@@ -89,6 +89,62 @@ def housekeeping_scratch_prune(runner) -> None:
             logger.info("Scratch prune: started the idle pass for %s", home)
 
 
+def housekeeping_prune_stale_local_sessions(runner, max_age_days: int = 7) -> int:
+    """Prune inactive ``local`` routing entries older than *max_age_days* from ``SessionStore``.
+
+    Mutates the live in-memory routing index under ``store._lock`` and persists once via
+    ``_save_entries()`` (updating both ``state.db`` ``gateway_routing`` and ``sessions.json``).
+    Never touches non-local channels or currently running / active-turn entries.
+    """
+    from datetime import datetime, timedelta
+    from gateway.config import Platform
+
+    store = getattr(runner, "session_store", None)
+    if store is None:
+        return 0
+    snapshot_fn = getattr(runner, "_snapshot_running_agents", None)
+    if callable(snapshot_fn):
+        running_keys = set(snapshot_fn().keys())
+    else:
+        running_keys = set((getattr(runner, "_running_agents", None) or {}).keys())
+
+    stale_keys: list[str] = []
+    lock = getattr(store, "_lock", None)
+    guard = lock if lock is not None else contextlib.nullcontext()
+    with guard:
+        entries = getattr(store, "_entries", None) or {}
+        for key, entry in list(entries.items()):
+            if key in running_keys or getattr(entry, "active_turn_token", None):
+                continue
+            platform = getattr(entry, "platform", None)
+            if platform is not None:
+                if platform != Platform.LOCAL:
+                    continue
+            elif ":local:" not in key:
+                continue
+            ts = getattr(entry, "updated_at", None) or getattr(entry, "created_at", None)
+            if not isinstance(ts, datetime):
+                continue
+            now = datetime.now(ts.tzinfo) if ts.tzinfo is not None else datetime.now()
+            if ts < now - timedelta(days=max_age_days):
+                stale_keys.append(key)
+        if stale_keys:
+            drop_fn = getattr(store, "_drop_routes_locked", None)
+            if callable(drop_fn):
+                drop_fn(stale_keys)
+            else:
+                for key in stale_keys:
+                    entries.pop(key, None)
+
+    if stale_keys:
+        store._save_entries()
+        logger.info(
+            "Stale local session prune: removed %d stale local routing entr%s (>%dd)",
+            len(stale_keys), "y" if len(stale_keys) == 1 else "ies", max_age_days,
+        )
+    return len(stale_keys)
+
+
 def maybe_post_auto_prune_prompt(runner, loop) -> None:
     """One housekeeping tick: post the prompt to every served profile that has a home channel, a
     low disk and no decision yet. Cheap when nothing is due (two syscalls + a YAML read per
