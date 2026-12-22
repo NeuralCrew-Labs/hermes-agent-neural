@@ -1431,7 +1431,9 @@ class GatewayInboundMixin(
         self, event: MessageEvent, source: SessionSource, is_internal: bool,
     ) -> bool:
         """Return True when a group message may open/continue a turn; False when silently observed or escalated."""
-        if is_internal or event.get_command():
+        from gateway.session_ingress import executing_admission
+
+        if is_internal or event.get_command() or executing_admission.get():
             return True
         adapter = self._group_arbiter_adapter(source)
         if adapter is None:
@@ -1497,7 +1499,12 @@ class GatewayInboundMixin(
             return False
 
         # Non-actionable sticker/reaction/empty fast-path (0 LLM)
-        if is_non_actionable_media_only(raw_text, media_types, signals):
+        if is_non_actionable_media_only(
+            raw_text,
+            media_types,
+            signals,
+            message_type=getattr(event, "message_type", None),
+        ):
             _record("OBSERVE_ONLY")
             logger.info("group_social_arbiter action=OBSERVE_ONLY reason=non_actionable_media chat=%s", chat_id)
             return False

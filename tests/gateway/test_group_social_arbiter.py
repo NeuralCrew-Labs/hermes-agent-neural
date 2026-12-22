@@ -435,3 +435,44 @@ def test_startup_guard_allows_arbiter_gated_whatsapp_open_group_policy(monkeypat
         )
     }
     assert _own_policy_open_startup_violation(cfg_open_dm) is not None
+
+
+@pytest.mark.asyncio
+async def test_arbiter_skips_fifo_replay_via_executing_admission(tmp_path):
+    from gateway.session_ingress import executing_admission
+
+    adapter = _make_adapter()
+    runner = _make_inbound_runner(adapter, tmp_path)
+    ev = _group_ev("@Ragnar hola", signals={"bot_mentioned": True})
+    token = executing_admission.set(True)
+    try:
+        with patch("gateway.group_social_arbiter.arbitrate_group_message", new=AsyncMock()) as mock_arb:
+            assert await runner._apply_group_social_arbiter(ev, ev.source, is_internal=False) is True
+            mock_arb.assert_not_called()
+    finally:
+        executing_admission.reset(token)
+    assert runner._group_ring_buffer.recent(ev.source.chat_id) == []
+
+
+def test_sticker_placeholder_fast_path_and_timeout():
+    from gateway.group_social_arbiter import DEFAULT_ARBITER_TIMEOUT_S
+
+    assert DEFAULT_ARBITER_TIMEOUT_S == 7.0
+    assert (
+        is_non_actionable_media_only(
+            "[Sticker] [sticker could not be downloaded]",
+            [],
+            {},
+            message_type=MessageType.STICKER,
+        )
+        is True
+    )
+    assert (
+        is_non_actionable_media_only(
+            "[Sticker] [sticker could not be downloaded]",
+            [],
+            {"reply_to_is_own_message": True},
+            message_type=MessageType.STICKER,
+        )
+        is False
+    )

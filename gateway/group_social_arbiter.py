@@ -29,7 +29,7 @@ from gateway.whatsapp_intake_arbiter import _extract_json_object
 logger = logging.getLogger("gateway.group_social_arbiter")
 
 AUX_TASK = "group_social_arbiter"
-DEFAULT_ARBITER_TIMEOUT_S = 4.5
+DEFAULT_ARBITER_TIMEOUT_S = 7.0
 VALID_ACTIONS = frozenset({"OBSERVE_ONLY", "RESPOND", "ESCALATE_DM"})
 DEFAULT_RING_MAX_MESSAGES = 20
 DEFAULT_RING_TTL_SECONDS = 1800
@@ -381,11 +381,20 @@ def _has_literal_bot_invocation(signals: dict[str, Any]) -> bool:
     )
 
 
-def is_non_actionable_media_only(text: str, media_types: list[str], signals: dict[str, Any]) -> bool:
-    """True when a group event is sticker/reaction/empty with zero text and zero bot invocation."""
-    if (text or "").strip():
-        return False
+def is_non_actionable_media_only(
+    text: str,
+    media_types: list[str],
+    signals: dict[str, Any],
+    *,
+    message_type: Any = None,
+) -> bool:
+    """True when a group event is sticker/reaction/empty with zero bot invocation."""
     if _has_literal_bot_invocation(signals) or signals.get("reply_to_is_own_message"):
+        return False
+    msg_type_str = str(getattr(message_type, "value", message_type or "")).strip().lower()
+    if msg_type_str in _NON_ACTIONABLE_MEDIA_KINDS:
+        return True
+    if (text or "").strip():
         return False
     if not media_types:
         return True
