@@ -971,10 +971,10 @@ class GatewayBusySessionMixin:
         self, event: MessageEvent, source: SessionSource, adapter: Any, ctx: Any, reply_text: str,
     ) -> None:
         """Edit the active unexpired progress bubble in place + emit reset, else send directly."""
-        is_telegram = getattr(source, "platform", None) == Platform.TELEGRAM
+        use_finalize_raw = getattr(source, "platform", None) in {Platform.TELEGRAM, Platform.DISCORD}
         payload_text = (
             reply_text
-            if is_telegram
+            if use_finalize_raw
             else (adapter.format_message(reply_text) if hasattr(adapter, "format_message") else reply_text)
         )
         bubble_id = getattr(ctx, "_progress_bubble_msg_id", None) if ctx is not None else None
@@ -985,7 +985,7 @@ class GatewayBusySessionMixin:
         edited = False
         if bubble_id and not bubble_expired and bubble_age < max_age and hasattr(adapter, "edit_message"):
             try:
-                if is_telegram:
+                if use_finalize_raw:
                     res = await adapter.edit_message(
                         chat_id=source.chat_id,
                         message_id=str(bubble_id),
@@ -1154,7 +1154,8 @@ class GatewayBusySessionMixin:
         running_agent = _busy_state.turn.agent if _busy_state else None
         if (
             effective_mode == "smart"
-            and getattr(event.source, "platform", None) in {Platform.WHATSAPP, Platform.TELEGRAM}
+            and getattr(event.source, "platform", None) in {Platform.WHATSAPP, Platform.TELEGRAM, Platform.DISCORD}
+            and not getattr(event.source, "is_bot", False)
             and running_agent is not None
             and running_agent is not _AGENT_PENDING_SENTINEL
         ):

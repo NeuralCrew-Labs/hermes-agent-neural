@@ -22,7 +22,7 @@ from pathlib import Path
 from agent.i18n import t
 from gateway.config import Platform
 
-_SMART_INTAKE_PLATFORMS = frozenset({Platform.WHATSAPP, Platform.TELEGRAM})
+_SMART_INTAKE_PLATFORMS = frozenset({Platform.WHATSAPP, Platform.TELEGRAM, Platform.DISCORD})
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_busy import approval_input_words
@@ -1340,8 +1340,10 @@ class GatewayInboundMixin(
         return False, None
 
     async def _apply_whatsapp_idle_batch_analysis(self, event: MessageEvent, source: SessionSource) -> None:
-        """Analyze a multi-bubble idle burst (WhatsApp/Telegram) before authority serialization drops ``_batch_items``."""
+        """Analyze a multi-bubble idle burst (WhatsApp/Telegram/Discord) before authority serialization drops ``_batch_items``."""
         if getattr(source, "platform", None) not in _SMART_INTAKE_PLATFORMS:
+            return
+        if getattr(source, "is_bot", False):
             return
         batch_items = getattr(event, "_batch_items", None)
         if not isinstance(batch_items, list) or len(batch_items) < 2:
@@ -1398,7 +1400,7 @@ class GatewayInboundMixin(
         platform = getattr(source, "platform", None)
         if platform not in _SMART_INTAKE_PLATFORMS:
             return None
-        if str(getattr(source, "chat_type", "") or "").strip().lower() not in {"group", "channel", "forum"}:
+        if str(getattr(source, "chat_type", "") or "").strip().lower() not in {"group", "channel", "forum", "thread"}:
             return None
         adapter = None
         with suppress(Exception):
@@ -1408,11 +1410,12 @@ class GatewayInboundMixin(
                 adapter = self._delivery_adapter_for(source)
         if adapter is None:
             return None
-        flag_method = (
-            "_telegram_group_social_arbiter_enabled"
-            if platform == Platform.TELEGRAM
-            else "_whatsapp_group_social_arbiter_enabled"
-        )
+        if platform == Platform.TELEGRAM:
+            flag_method = "_telegram_group_social_arbiter_enabled"
+        elif platform == Platform.DISCORD:
+            flag_method = "_discord_group_social_arbiter_enabled"
+        else:
+            flag_method = "_whatsapp_group_social_arbiter_enabled"
         enabled_fn = getattr(adapter, flag_method, None)
         if not (callable(enabled_fn) and enabled_fn()):
             return None
@@ -1456,7 +1459,14 @@ class GatewayInboundMixin(
         )
 
         platform = getattr(source, "platform", None)
-        platform_key = "telegram" if platform == Platform.TELEGRAM else "whatsapp"
+        if platform == Platform.DISCORD and getattr(source, "is_bot", False):
+            return True
+        if platform == Platform.TELEGRAM:
+            platform_key = "telegram"
+        elif platform == Platform.DISCORD:
+            platform_key = "discord"
+        else:
+            platform_key = "whatsapp"
         signals = dict(
             getattr(event, "_group_signals", None)
             or getattr(event, "_wa_group_signals", None)
@@ -1467,7 +1477,12 @@ class GatewayInboundMixin(
 
         chat_id = str(getattr(source, "chat_id", "") or "")
         thread_id = str(getattr(source, "thread_id", "") or "").strip()
-        base_key = f"{chat_id}:t:{thread_id}" if (platform_key == "telegram" and thread_id) else chat_id
+        if platform_key == "telegram" and thread_id:
+            base_key = f"{chat_id}:t:{thread_id}"
+        elif platform_key == "discord":
+            base_key = f"discord:{thread_id or chat_id}"
+        else:
+            base_key = chat_id
         profile_tag = str(getattr(source, "profile", "") or "").strip()
         buffer_key = f"{profile_tag}:{base_key}" if (profile_tag and profile_tag not in {"default", "main"}) else base_key
         chat_name = str(getattr(source, "chat_name", "") or chat_id)
@@ -1475,7 +1490,7 @@ class GatewayInboundMixin(
         resolved = resolve_group_arbiter_settings(
             extra,
             platform_key=platform_key,
-            default=(platform_key != "telegram"),
+            default=(platform_key not in {"telegram", "discord"}),
         )
         policies = resolved["group_policies"]
         group_profile = str(policies.get(chat_id) or "client").strip().lower()

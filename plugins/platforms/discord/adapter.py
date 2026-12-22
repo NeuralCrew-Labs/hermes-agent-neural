@@ -1184,6 +1184,45 @@ from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
 
 
+def _load_root_discord_batch_defaults(root_home: Optional[Any] = None) -> dict[str, Any]:
+    """Read root ``config.yaml`` Discord text-batch settings for secondary profiles."""
+    from pathlib import Path
+
+    try:
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+        from utils import fast_safe_load
+
+        root = Path(root_home) if root_home is not None else get_default_hermes_root()
+        if root_home is None and get_hermes_home().resolve(strict=False) == root.resolve(strict=False):
+            return {}
+        cfg_path = root / "config.yaml"
+        if not cfg_path.is_file():
+            return {}
+        data = fast_safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        top_dc = data.get("discord")
+        if not isinstance(top_dc, dict):
+            top_dc = {}
+        plat_extra = ((data.get("platforms") or {}).get("discord") or {}).get("extra")
+        if not isinstance(plat_extra, dict):
+            plat_extra = {}
+        merged = {**top_dc, **plat_extra}
+        defaults: dict[str, Any] = {}
+        for key in (
+            "text_batch_delay_seconds",
+            "text_batch_split_delay_seconds",
+            "text_batch_presence_extend_seconds",
+            "text_batch_hard_cap_seconds",
+            "multimodal_batching",
+        ):
+            val = merged.get(key)
+            if val is not None:
+                defaults[key] = val
+        return defaults
+    except Exception as exc:  # health: allow BLE001 -- fail soft on unreadable/invalid root config
+        logger.debug("_load_root_discord_batch_defaults skipped: %s", exc)
+        return {}
+
+
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
                      DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
@@ -1193,6 +1232,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     supports_code_blocks = True  # Discord markdown renders fenced code blocks natively
     allow_from_covers_groups = True  # no group_allow_from: allow_from is the one user allowlist
     splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
+    REQUIRES_EDIT_FINALIZE: bool = True
+    SPLITS_OVERSIZED_FINAL_EDIT: bool = True
     # A reply needing more messages goes out as one .md file (#152012; the #86581 flood was 31 messages).
     # If that upload fails the reply is still sent in full, paced by discord.py's rate-limit buckets.
     MAX_SPLIT_MESSAGES = 8
@@ -1225,9 +1266,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self.gateway_runner = None  # Set by gateway/run.py for cross-platform delivery
         self._voice_clients: dict[int, Any] = {}  # guild_id -> VoiceClient
         self._voice_locks: dict[int, asyncio.Lock] = {}  # guild_id -> serialize join/leave
-        # Text batching: merge rapid successive messages (Telegram-style)
-        self._text_batch_delay_seconds = env_float("HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS", 0.6)
-        self._text_batch_split_delay_seconds = env_float("HERMES_DISCORD_TEXT_BATCH_SPLIT_DELAY_SECONDS", 2.0)
+        # Text batching: merge rapid successive messages (configurable + root-inherited for secondary profiles)
+        self._typing_timestamps: dict[tuple[str, str], float] = {}
+        self._configure_discord_batch_delays()
         # A tagged bot may emit one logical response as several Discord
         # messages. Keep its unmentioned continuation chunks eligible for the
         # existing text batcher during this short, sender-scoped window.
@@ -1498,6 +1539,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             @self._client.event
             async def on_message(message: DiscordMessage):
                 await adapter_self._dispatch_discord_message(message)
+
+            @self._client.event
+            async def on_typing(channel, user, when):
+                adapter_self._record_user_typing(channel, user)
 
             @self._client.event
             async def on_message_edit(before: DiscordMessage, after: DiscordMessage):
@@ -4755,6 +4800,147 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         text = str(configured).strip().lower()
         return text in {"true", "1", "yes", "on"} if truthy else text not in {"false", "0", "no", "off"}
 
+    def _configure_discord_batch_delays(self) -> None:
+        """Load Discord batching params from ``config.extra`` with root inheritance for secondary profiles."""
+        import math
+
+        def _clamp(raw: Any, default: float, min_v: float, max_v: float) -> float:
+            try:
+                val = float(raw) if raw is not None else float(default)
+            except (TypeError, ValueError):
+                val = float(default)
+            if not math.isfinite(val):
+                val = float(default)
+            return max(min_v, min(max_v, val))
+
+        extra = getattr(getattr(self, "config", None), "extra", None)
+        extra_cfg = extra if isinstance(extra, dict) else {}
+        keys = (
+            "text_batch_delay_seconds",
+            "text_batch_split_delay_seconds",
+            "text_batch_presence_extend_seconds",
+            "text_batch_hard_cap_seconds",
+            "multimodal_batching",
+        )
+        root_defaults = _load_root_discord_batch_defaults() if any(extra_cfg.get(k) is None for k in keys) else {}
+
+        def _pick(key: str) -> Any:
+            val = extra_cfg.get(key)
+            return root_defaults.get(key) if val is None else val
+
+        raw_delay = _pick("text_batch_delay_seconds")
+        raw_split = _pick("text_batch_split_delay_seconds")
+        raw_presence = _pick("text_batch_presence_extend_seconds")
+        raw_cap = _pick("text_batch_hard_cap_seconds")
+        raw_mm = _pick("multimodal_batching")
+
+        self._text_batch_delay_seconds = (
+            _clamp(raw_delay, 0.6, 0.0, 20.0)
+            if raw_delay is not None
+            else env_float("HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS", 0.6)
+        )
+        self._text_batch_split_delay_seconds = (
+            _clamp(raw_split, max(2.0, self._text_batch_delay_seconds), self._text_batch_delay_seconds, 25.0)
+            if raw_split is not None
+            else env_float("HERMES_DISCORD_TEXT_BATCH_SPLIT_DELAY_SECONDS", 2.0)
+        )
+        self._text_batch_presence_extend_seconds = _clamp(raw_presence, 0.0, 0.0, 10.0)
+        self._text_batch_hard_cap_seconds = (
+            _clamp(raw_cap, max(0.0, self._text_batch_delay_seconds), self._text_batch_delay_seconds, 30.0)
+            if raw_cap is not None
+            else 0.0
+        )
+        self._multimodal_batching = bool(raw_mm) if raw_mm is not None else False
+
+    def _record_user_typing(self, channel: Any, user: Any) -> None:
+        """Record a non-bot user typing event timestamp for presence-extended text batching."""
+        if user is None or channel is None or getattr(user, "bot", False):
+            return
+        now = time.monotonic()
+        store = getattr(self, "_typing_timestamps", None)
+        if store is None:
+            store = self._typing_timestamps = {}
+        store[(str(getattr(channel, "id", "")), str(getattr(user, "id", "")))] = now
+        if len(store) > 500:
+            for k in [key for key, ts in store.items() if (now - ts) > 30.0]:
+                store.pop(k, None)
+
+    async def _is_sender_composing(self, event: MessageEvent) -> bool:
+        """True when Discord reported this human user typing within the last 8 seconds."""
+        source = getattr(event, "source", None)
+        if source is None or getattr(source, "is_bot", False):
+            return False
+        store = getattr(self, "_typing_timestamps", None)
+        if not store:
+            return False
+        channel_key = str(getattr(source, "thread_id", None) or getattr(source, "chat_id", "") or "")
+        user_key = str(getattr(source, "user_id", "") or "")
+        ts = store.get((channel_key, user_key))
+        return bool(ts is not None and (time.monotonic() - ts) <= 8.0)
+
+    def _discord_group_social_arbiter_enabled(self) -> bool:
+        """True when Discord passive channel/thread observation + AI social arbitration is enabled."""
+        from gateway.group_social_arbiter import is_group_social_arbiter_enabled
+
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        return is_group_social_arbiter_enabled(
+            extra,
+            env_value=_scoped_gate_env("DISCORD_GROUP_SOCIAL_ARBITER"),
+            platform_key="discord",
+            default=False,
+        )
+
+    def _discord_group_signals(
+        self,
+        message: Any,
+        *,
+        is_free_channel: bool,
+        in_bot_thread: bool,
+        mention_prefix: bool,
+    ) -> dict[str, Any]:
+        """Extract ephemeral group arbitration signals from a Discord message (never stored in metadata)."""
+        client_user = getattr(getattr(self, "_client", None), "user", None)
+        bot_ids: list[str] = []
+        if client_user is not None:
+            if getattr(client_user, "id", None) is not None:
+                bot_ids.append(str(client_user.id))
+            if getattr(client_user, "name", None):
+                bot_ids.append(str(client_user.name).strip().lower())
+        mentioned_ids = [
+            str(u.id) for u in (getattr(message, "mentions", None) or ())
+            if getattr(u, "id", None) is not None
+        ]
+        reference = getattr(message, "reference", None)
+        resolved_ref = getattr(reference, "resolved", None) if reference is not None else None
+        quoted_author = getattr(resolved_ref, "author", None) if resolved_ref is not None else None
+        quoted_author_id = (
+            str(quoted_author.id)
+            if (quoted_author is not None and getattr(quoted_author, "id", None) is not None)
+            else ""
+        )
+        quoted_text = str(getattr(resolved_ref, "content", None) or "")[:300]
+        client_id_str = str(getattr(client_user, "id", "") or "") if client_user is not None else ""
+        is_reply_to_own = bool(quoted_author_id and client_id_str and quoted_author_id == client_id_str)
+        reply_to_is_other_bot = bool(
+            quoted_author is not None
+            and getattr(quoted_author, "bot", False)
+            and not is_reply_to_own
+        )
+        bot_mentioned = bool(self._self_is_explicitly_mentioned(message) or mention_prefix)
+        return {
+            "bot_mentioned": bot_mentioned,
+            "mention_pattern_matched": False,
+            "spoken_mention": False,
+            "reply_to_is_own_message": is_reply_to_own,
+            "reply_to_is_other_bot": reply_to_is_other_bot,
+            "mentioned_ids": list(dict.fromkeys(mentioned_ids)),
+            "bot_ids": list(dict.fromkeys(bot_ids)),
+            "quoted_author_id": quoted_author_id,
+            "quoted_text": quoted_text,
+            "is_free_response": bool(is_free_channel),
+            "in_bot_thread": bool(in_bot_thread),
+        }
+
     def _discord_require_mention(self) -> bool:
         """Return whether Discord channel messages require a bot mention."""
         return self._extra_or_env_flag("require_mention", "DISCORD_REQUIRE_MENTION", "true", truthy=False)
@@ -5977,6 +6163,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 normalized_content = normalized_content.replace(f"<@{self._client.user.id}>", "").strip()
                 normalized_content = normalized_content.replace(f"<@!{self._client.user.id}>", "").strip()
             message.content = normalized_content
+        is_free_channel = False
+        in_bot_thread = False
+        admitted_for_arbiter_only = False
         if not isinstance(message.channel, discord.DMChannel):
             channel_ids = {str(message.channel.id)}
             if parent_channel_id:
@@ -6009,7 +6198,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     and not mention_prefix
                     and not self._is_bot_tag_debounce_continuation(message)
                 ):
-                    return False
+                    if not is_automated_message(message) and self._discord_group_social_arbiter_enabled():
+                        admitted_for_arbiter_only = True
+                    else:
+                        return False
         # Auto-thread: isolate each @mention in a text channel into its own thread (Slack-style).
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
@@ -6020,7 +6212,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             )
             auto_thread = self._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true", truthy=True)
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
-            if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
+            if (
+                auto_thread and not skip_thread and not is_voice_linked_channel
+                and not is_reply_message and not admitted_for_arbiter_only
+            ):
                 thread = await self._auto_create_thread(message)
                 if thread:
                     parent_channel_id = str(message.channel.id)
@@ -6150,12 +6345,36 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         )
         if is_automated_message(message) and self._is_bot_tag_debounce_continuation(message):
             event._bot_tag_debounce = True  # type: ignore[attr-defined]
+        if (
+            not isinstance(message.channel, discord.DMChannel)
+            and not is_automated_message(message)
+            and self._discord_group_social_arbiter_enabled()
+        ):
+            event._group_signals = self._discord_group_signals(  # type: ignore[attr-defined]
+                message,
+                is_free_channel=is_free_channel,
+                in_bot_thread=in_bot_thread,
+                mention_prefix=mention_prefix,
+            )
 
-        # Track participation so follow-ups in this thread don't need @mention.
-        if thread_id:
+        # Track participation so follow-ups in this thread don't need @mention (never on passive-only observe).
+        if thread_id and not admitted_for_arbiter_only:
             await self._threads.mark_async(thread_id)
-        # Only live plain text is batched: recovery candidates are complete; coalescing would replay IDs.
-        if (not recovered and msg_type == MessageType.TEXT and self._text_batch_delay_seconds > 0):
+        # Only live plain text (or multimodal when enabled) is batched: recovery candidates are complete.
+        should_batch = (
+            not recovered
+            and self._text_batch_delay_seconds > 0
+            and msg_type != MessageType.COMMAND
+            and (
+                msg_type == MessageType.TEXT
+                or (
+                    not is_automated_message(message)
+                    and getattr(self, "_multimodal_batching", False)
+                    and self._should_batch_event(event)
+                )
+            )
+        )
+        if should_batch:
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)
@@ -7060,6 +7279,20 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
         _env_default("DISCORD_REPLY_TO_MODE", "off" if _discord_rtm is False else str(_discord_rtm).lower())
     # Public config keys win over the generic ``extra`` form.
     _websocket_liveness_cfg = {**_discord_extra, **discord_cfg}
+    for _ux_key in (
+        "text_batch_delay_seconds",
+        "text_batch_split_delay_seconds",
+        "text_batch_presence_extend_seconds",
+        "text_batch_hard_cap_seconds",
+        "multimodal_batching",
+        "group_social_arbiter",
+        "group_admin_ids",
+        "group_escalation_targets",
+        "group_policies",
+    ):
+        _ux_val = _websocket_liveness_cfg.get(_ux_key)
+        if _ux_val is not None:
+            seeded_extra[_ux_key] = _ux_val
     # WebSocket health knobs (REST 200 is not Gateway health); legacy liveness_* aliases accepted.
     for primary_key, legacy_key, env_key in _YAML_WEBSOCKET_LIVENESS_KEYS:
         value = _websocket_liveness_cfg.get(primary_key)

@@ -73,6 +73,16 @@ engine_patches:
       - plugins/platforms/telegram/adapter.py
       - plugins/platforms/telegram/telegram_batching.py
     summary: "Telegram adaptation of Bloques 1-3: delayed Spanish progress bubble with finalize=True edit-in-place and overflow split, explicit human burst delay without presence, smart busy intake (skipping legacy grace queue), topic-isolated GroupRingBuffer, and free_response_chats bypass for ingest groups."
+  - id: discord_ux_intelligence
+    env: dev
+    files:
+      - gateway/group_social_arbiter.py
+      - gateway/platforms/helpers.py
+      - gateway/run_busy.py
+      - gateway/run_inbound.py
+      - plugins/platforms/discord/adapter.py
+      - plugins/platforms/discord/adapter_hint.py
+    summary: "Discord adaptation of Bloques 1-3: delayed Spanish progress with REQUIRES_EDIT_FINALIZE/SPLITS_OVERSIZED_FINAL_EDIT overflow split (>2000 chars), root-inherited batching (4.5/6.0/3.5/18.0 + multimodal) wired to native on_typing, smart busy intake excluding bots, group social arbiter with auto_thread passive-observe guard and reply_to_is_other_bot silence, and native Discord formatting hint."
   - id: whatsapp_bridge_hardening
     env: both
     files:

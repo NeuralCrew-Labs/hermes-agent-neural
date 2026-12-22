@@ -299,7 +299,7 @@ def typing_refresh_wanted(adapter: Any, event: MessageEvent) -> bool:
     if getattr(event, "_heartbeat_session_id", None):
         return False
     source = getattr(event, "source", None)
-    if getattr(source, "chat_type", None) in ("group", "channel"):
+    if getattr(source, "chat_type", None) in ("group", "channel", "thread", "forum"):
         sig = getattr(event, "_group_signals", None) or getattr(event, "_wa_group_signals", None)
         if isinstance(sig, dict) and not (
             sig.get("is_free_response")

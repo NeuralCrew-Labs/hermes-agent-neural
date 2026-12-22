@@ -112,17 +112,21 @@ def load_root_platform_group_defaults(
     try:
         from utils import fast_safe_load
 
-        data = fast_safe_load(cfg_path.read_text(encoding="utf-8"))
+        data = fast_safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        top_plat = data.get(plat)
+        if not isinstance(top_plat, dict):
+            top_plat = {}
         plat_extra = (
-            ((data or {}).get("platforms") or {}).get(plat) or {}
+            (data.get("platforms") or {}).get(plat) or {}
         ).get("extra") or {}
         if not isinstance(plat_extra, dict):
             plat_extra = {}
+        merged_extra = {**top_plat, **plat_extra}
         defaults: dict[str, Any] = {
-            "group_social_arbiter": plat_extra.get("group_social_arbiter"),
-            "group_admin_ids": _clean_str_list(plat_extra.get("group_admin_ids")),
-            "group_escalation_targets": _clean_str_list(plat_extra.get("group_escalation_targets")),
-            "group_policies": _clean_policy_map(plat_extra.get("group_policies")),
+            "group_social_arbiter": merged_extra.get("group_social_arbiter"),
+            "group_admin_ids": _clean_str_list(merged_extra.get("group_admin_ids")),
+            "group_escalation_targets": _clean_str_list(merged_extra.get("group_escalation_targets")),
+            "group_policies": _clean_policy_map(merged_extra.get("group_policies")),
         }
     except Exception as exc:  # health: allow BLE001 -- fail soft on unreadable/invalid root config
         logger.debug("load_root_platform_group_defaults(%s) skipped for %s: %s", plat, cfg_path, exc)
