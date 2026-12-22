@@ -4052,6 +4052,13 @@ class GatewayRunner(
         _native_slack_task_cards: Any = None
         needs_progress_queue: Any = None
         _generic_status_phrase: Any = None
+        progress_initial_delay_seconds: int = 0
+        progress_first_turn_delay_seconds: int = 0
+        progress_edit_interval_seconds: int = 0
+        progress_heartbeat_max_interval_seconds: int = 0
+        progress_dynamic_narration: bool = False
+        replace_progress_with_final: bool = False
+        progress_edit_max_age_seconds: int = 840
 
     @dataclasses.dataclass
     class _RunAgentWorker:

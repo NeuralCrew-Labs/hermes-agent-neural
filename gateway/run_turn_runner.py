@@ -810,6 +810,58 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
 
+    def _prepare_clarify_progress_bubble(self) -> Optional[str]:
+        """Pause progress/heartbeats while clarify waits, and mark any active bubble as waiting."""
+        ctx = self._ctx
+        ctx._progress_clarify_active = True
+        if not getattr(ctx, "replace_progress_with_final", False):
+            return None
+        msg_id = getattr(ctx, "_progress_bubble_msg_id", None)
+        created_at = getattr(ctx, "_progress_bubble_created_at", None)
+        if not msg_id or created_at is None or getattr(ctx, "_progress_bubble_expired", False):
+            return None
+        max_age_s = float(getattr(ctx, "progress_edit_max_age_seconds", 840) or 840)
+        if (time.monotonic() - float(created_at)) >= max_age_s:
+            return None
+        adapter = ctx._status_adapter
+        if adapter is None or not hasattr(adapter, "edit_message"):
+            return None
+        from gateway.progress_narrator import progress_text
+        self._schedule(
+            adapter.edit_message(ctx._status_chat_id, str(msg_id), progress_text("gateway.progress.clarify_waiting")),
+            "Clarify waiting progress edit failed to schedule",
+        )
+        return str(msg_id)
+
+    def _finalize_clarify_progress_bubble(
+        self, prior_bubble_id: Optional[str], *, question: str, response: Any, answered: bool, skipped: bool,
+    ) -> None:
+        """Freeze a concise Spanish Q&A record on the old bubble, rotate to a fresh bubble, and resume progress."""
+        ctx = self._ctx
+        try:
+            if not prior_bubble_id:
+                return
+            adapter = ctx._status_adapter
+            if adapter is not None and hasattr(adapter, "edit_message"):
+                from gateway.progress_narrator import format_clarify_record
+                record = format_clarify_record(question, None if not answered else str(response or ""), skipped=skipped, expired=not answered)
+                self._schedule(
+                    adapter.edit_message(ctx._status_chat_id, prior_bubble_id, record),
+                    "Clarify record progress edit failed to schedule",
+                )
+            ctx._progress_bubble_msg_id = None
+            ctx._progress_bubble_created_at = None
+            ctx._progress_bubble_expired = False
+            ctx.is_first_turn = False
+            ctx._progress_phase_started_at = time.monotonic()
+            recent = getattr(ctx, "_progress_recent_steps", None)
+            if isinstance(recent, list):
+                recent.clear()
+            if getattr(ctx, "progress_queue", None) is not None:
+                ctx.progress_queue.put(("__reset__",))
+        finally:
+            ctx._progress_clarify_active = False
+
     def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True) -> tuple[str, bool]:
         """One card: register, send, wait, then retire it (no answer) or re-arm (answer).
         Returns ``(response, answered)``; the caller decides what "no answer" means."""
@@ -854,6 +906,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 flush(timeout=3.0)
         except Exception:
             logger.debug("Stream-consumer flush before clarify prompt failed", exc_info=True)
+        prior_bubble_id = self._prepare_clarify_progress_bubble()
         fut = self._schedule(
             self._send_shared_clarify(entry, **send_kwargs),
             "Clarify send failed to schedule",
@@ -865,6 +918,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         response, answered = _clarify_send_then_wait(
             fut, clarify_id=clarify_id, session_key=session_key, clarify_mod=clarify_mod,
             fallback=_text_fallback)
+        self._finalize_clarify_progress_bubble(
+            prior_bubble_id, question=question, response=response, answered=answered,
+            skipped=response == clarify_mod.SKIPPED,
+        )
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
             authority.sessions[session_id].controls.snapshot(session_id, generation)

@@ -1512,6 +1512,16 @@ class _ExtractedResponse:
     pre_extract: str
 
 
+@dataclass(frozen=True)
+class _FinalEditTarget:
+    """Active progress bubble eligible to be edited in place with the turn's final response."""
+    chat_id: str
+    message_id: str
+    created_at: float
+    max_age_s: float
+    generation: Optional[int] = None
+
+
 _PLAINTEXT_GATEWAY_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?gateway[.!?\s]*$", re.IGNORECASE),
     re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?hermes\s+gateway[.!?\s]*$", re.IGNORECASE),
@@ -1867,6 +1877,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # Post-delivery one-shots per session_key: bare callback (legacy) or ``(generation,
         # callback)`` so a stale run can't clear a fresher run's callback.
         self._post_delivery_callbacks: dict[str, Any] = {}
+        self._final_edit_targets: dict[str, _FinalEditTarget] = {}
         self._expected_cancelled_tasks: set[asyncio.Task] = set()
         self._busy_session_handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]] = None
         # Owning multiplex profile (None on primary); see _session_key_profile.
@@ -3370,6 +3381,71 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         self._post_delivery_callbacks.pop(session_key, None)
         return callback if callable(callback) else None
 
+    def register_final_edit_target(self, session_key: str, target: _FinalEditTarget) -> None:
+        """Register an active progress bubble to receive this turn's final response via ``edit_message``."""
+        if not session_key or target is None:
+            return
+        targets = getattr(self, "_final_edit_targets", None)
+        if targets is None:
+            targets = {}
+            self._final_edit_targets = targets
+        existing = targets.get(session_key)
+        if (
+            existing is not None
+            and existing.generation is not None
+            and target.generation is not None
+            and int(target.generation) < int(existing.generation)
+        ):
+            return
+        targets[session_key] = target
+
+    def pop_final_edit_target(
+        self, session_key: str, *, generation: int | None = None
+    ) -> Optional[_FinalEditTarget]:
+        """Pop the registered final-edit target, honoring generation ownership when both sides carry one."""
+        targets = getattr(self, "_final_edit_targets", None)
+        if not session_key or not targets:
+            return None
+        target = targets.get(session_key)
+        if target is None:
+            return None
+        if generation is not None and target.generation is not None and int(target.generation) != int(generation):
+            return None
+        targets.pop(session_key, None)
+        return target
+
+    async def _try_edit_final_target(
+        self,
+        delivery_adapter: "BasePlatformAdapter",
+        session_key: str,
+        generation: int | None,
+        content: str,
+        *,
+        finalize: bool = True,
+    ) -> Optional[SendResult]:
+        """Edit the active progress bubble in place if unexpired; return None to fall back to send()."""
+        target = delivery_adapter.pop_final_edit_target(session_key, generation=generation)
+        if target is None and delivery_adapter is not self:
+            target = self.pop_final_edit_target(session_key, generation=generation)
+        if target is None:
+            return None
+        age_s = time.monotonic() - float(target.created_at)
+        if age_s >= float(target.max_age_s):
+            logger.info("final_edit_in_place_fallback reason=expired age_s=%.1f", age_s)
+            return None
+        try:
+            result = await delivery_adapter.edit_message(
+                target.chat_id, target.message_id, content, finalize=finalize,
+            )
+            if getattr(result, "success", False):
+                extra_count = len(getattr(result, "continuation_message_ids", ()) or ())
+                logger.info("final_edit_in_place_ok chunks_count=%d age_s=%.1f", 1 + extra_count, age_s)
+                return result
+            logger.warning("final_edit_in_place_fallback reason=%s", getattr(result, "error", "edit_failed"))
+        except Exception as err:
+            logger.warning("final_edit_in_place_fallback reason=%s", err, exc_info=True)
+        return None
+
     # ── Processing lifecycle hooks (Discord 👀/✅/❌ reactions). Adapters exposing
     # ``_add_reaction(chat_id, message_id, emoji)`` / ``_remove_reaction(chat_id, message_id)``
     # can just set the emoji attributes; left ``None`` the hook is a no-op.
@@ -4159,6 +4235,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                         len(text_content), event.source.chat_id)
             if obligation_id is not None:
                 await self._release_turn_marker(event)  # the ledger now owns the crash recovery
+            generation = getattr(event, "_hermes_run_generation", None)
+            edited = await self._try_edit_final_target(
+                delivery_adapter, session_key, generation, text_content, finalize=True,
+            )
+            if edited is not None:
+                stop_reply_clock(delivery_adapter, event.source.chat_id, edited)
+                return edited
             result = await delivery_adapter._send_with_retry(
                 chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
             stop_reply_clock(delivery_adapter, event.source.chat_id, result)
@@ -4208,7 +4291,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     logical_platform=event.source.platform, chat_id=event.source.chat_id, metadata=_thread_metadata)
             if content is None:
                 return _thread_metadata
-            await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            live = self._final_delivery_adapter(event.source)
+            session_key = getattr(event, "_hermes_session_key", "") or ""
+            generation = getattr(event, "_hermes_run_generation", None)
+            edited = await self._try_edit_final_target(live, session_key, generation, content, finalize=True)
+            if edited is None:
+                await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
         except Exception as notify_err:
             logger.error(
                 "[%s] Failed to send error notification to user: %s", self.name, notify_err, exc_info=True)
@@ -4222,6 +4310,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         live = self._final_delivery_adapter(event.source)
         human_delay = live._get_human_delay()
         images, media_files, local_files = extracted.images, extracted.media_files, extracted.local_files
+        if not anything_sent and (images or media_files or local_files):
+            session_key = getattr(event, "_hermes_session_key", "") or ""
+            generation = getattr(event, "_hermes_run_generation", None)
+            from gateway.progress_narrator import progress_text
+            await self._try_edit_final_target(
+                live, session_key, generation, progress_text("gateway.progress.media_only_caption"), finalize=True,
+            )
         if images:
             logger.info("[%s] Extracted %d image(s) to send as attachments", self.name, len(images))
             await live._send_image_batch(event, images, metadata, human_delay, record_delivery)
@@ -4333,6 +4428,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""
+        event._hermes_session_key = session_key
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
@@ -4355,6 +4451,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
             response = await handler(event)
             generation = getattr(interrupt_event, "_hermes_run_generation", None)
+            event._hermes_run_generation = generation
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
             with self._media_delivery_scope(event.source):
@@ -4370,6 +4467,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 response = None
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
+                live = self._final_delivery_adapter(event.source)
+                if getattr(live, "_final_edit_targets", None) or getattr(self, "_final_edit_targets", None):
+                    from gateway.progress_narrator import progress_text
+                    await self._try_edit_final_target(
+                        live, session_key, generation, progress_text("gateway.progress.silent_closed"), finalize=True,
+                    )
             else:
                 extracted = await self._extract_response_content(
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response)

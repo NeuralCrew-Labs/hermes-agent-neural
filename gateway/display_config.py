@@ -35,6 +35,14 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     # Working-state text on text-rendering indicators (Slack assistant status): "full"/true = verb +
     # argument preview, "verb" = verb only (keeps paths out of shared channels), "off"/false = static.
     "live_status": "full",
+    # Delayed single-bubble progress + edit-in-place final delivery (0 / False keeps legacy behavior).
+    "progress_initial_delay_seconds": 0,
+    "progress_first_turn_delay_seconds": 0,
+    "progress_edit_interval_seconds": 0,
+    "progress_heartbeat_max_interval_seconds": 0,
+    "progress_dynamic_narration": False,
+    "replace_progress_with_final": False,
+    "progress_edit_max_age_seconds": 840,
 }
 
 # Tiers: HIGH = editing, personal/team use; MEDIUM = editing but customer-facing;
@@ -197,8 +205,18 @@ def _norm_int(value: Any) -> int:
         return 0
 
 
+def _norm_non_neg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(parsed, 0)
+
+
 _NORMALISERS: dict[str, Any] = {
-    "tool_progress": _norm_tristate("all", "off", {"off", "new", "all", "verbose", "log"}),
+    "tool_progress": _norm_tristate("all", "off", {"off", "new", "all", "verbose", "log", "friendly"}),
     "show_reasoning": _norm_bool,
     "streaming": _norm_bool,
     "interim_assistant_messages": _norm_bool,
@@ -212,6 +230,13 @@ _NORMALISERS: dict[str, Any] = {
     "tool_progress_grouping": _norm_choice(("accumulate", "separate", "replace")),
     "reasoning_style": _norm_choice(("code", "blockquote", "subtext")),
     "tool_preview_length": _norm_int,
+    "progress_initial_delay_seconds": _norm_non_neg_int,
+    "progress_first_turn_delay_seconds": _norm_non_neg_int,
+    "progress_edit_interval_seconds": _norm_non_neg_int,
+    "progress_heartbeat_max_interval_seconds": _norm_non_neg_int,
+    "progress_dynamic_narration": _norm_bool,
+    "replace_progress_with_final": _norm_bool,
+    "progress_edit_max_age_seconds": _norm_non_neg_int,
 }
 
 

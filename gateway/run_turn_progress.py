@@ -351,6 +351,21 @@ class GatewayTurnProgressMixin:
     def _progress_build_message(self, tool_name, preview, args) -> Optional[str]:
         """Render the progress line. Verbose mode queues directly (no dedup) and returns None."""
         ctx = self._ctx
+        if ctx.progress_mode == "friendly":
+            from agent.display import get_tool_verb
+            from gateway.activity_labels import activity_label
+            from gateway.progress_narrator import sanitize_context_snippet
+
+            ctx.last_was_terminal_block[0] = False
+            verb = get_tool_verb(tool_name) or activity_label({"current_tool": tool_name}) or "avanzando"
+            clean_preview = sanitize_context_snippet(preview, max_len=100)
+            step_hint = f"{verb}: {clean_preview}" if clean_preview else str(verb)
+            recent = getattr(ctx, "_progress_recent_steps", None)
+            if isinstance(recent, list) and (not recent or recent[-1] != step_hint):
+                recent.append(step_hint)
+                if len(recent) > 4:
+                    del recent[:-4]
+            return step_hint
         from agent.display import get_tool_emoji
         emoji = get_tool_emoji(tool_name, default="⚙️")
         try:
@@ -653,6 +668,9 @@ class GatewayTurnProgressMixin:
         heartbeat_update: bool = False
         owed_tail: Any = None
         owed_tail_failures: int = 0
+        last_rendered_text: Optional[str] = None
+        last_activity_key: Optional[str] = None
+        pending_raw_msg: Optional[str] = None
 
     def _progress_edit_state(self, adapter) -> TurnRunner._ProgressEditState:
         ctx = self._ctx
@@ -837,7 +855,21 @@ class GatewayTurnProgressMixin:
             carried = st.progress_lines  # a carried remainder still unsent: it rides on to the next bubble
         st.owed_fresh = bool(carried)
         st.progress_msg_id, st.progress_lines = None, carried
-        self._ctx.last_progress_msg[0], self._ctx.repeat_count[0] = None, 0
+        st.last_rendered_text = None
+        st.last_activity_key = None
+        st.pending_raw_msg = None
+        st.suppress_replace_updates = False
+        ctx = self._ctx
+        ctx.last_progress_msg[0], ctx.repeat_count[0] = None, 0
+        if getattr(ctx, "replace_progress_with_final", False):
+            ctx._progress_bubble_msg_id = None
+            ctx._progress_bubble_created_at = None
+            ctx._progress_bubble_expired = False
+            ctx.is_first_turn = False
+            ctx._progress_phase_started_at = time.monotonic()
+            recent = getattr(ctx, "_progress_recent_steps", None)
+            if isinstance(recent, list):
+                recent.clear()
 
     def _progress_absorb(self, st, raw) -> Any:
         """Fold a queue item into the bubble buffer; returns the line to render this tick."""
@@ -888,7 +920,9 @@ class GatewayTurnProgressMixin:
                 else:
                     self._progress_absorb(st, raw)
                     await self._roll_progress_overflow_if_needed(st)
-        # Final edit with all remaining tools (only if editing works)
+        # Final edit with all remaining tools (only if editing works and final reply won't replace it)
+        if getattr(ctx, "replace_progress_with_final", False):
+            return
         if st.can_edit and st.progress_lines and st.progress_msg_id:
             await self._roll_progress_overflow_if_needed(st)
         await self._flush_progress_edit(st)
@@ -917,9 +951,13 @@ class GatewayTurnProgressMixin:
             st.flood_pending = True  # this tick's lines follow the owed tail of an earlier split
             return False
         if st.can_edit and st.progress_msg_id is not None:
-            result = await self._edit_progress_message(st, st.progress_msg_id, "\n".join(st.progress_lines))
+            text_to_send = "\n".join(st.progress_lines)
+            if st.last_rendered_text is not None and text_to_send == st.last_rendered_text:
+                return True
+            result = await self._edit_progress_message(st, st.progress_msg_id, text_to_send)
             if result.success:
                 st.flood_pending = False
+                st.last_rendered_text = text_to_send
                 return True
             if self._settle_partial_progress(st, result, []):
                 return True
@@ -943,7 +981,8 @@ class GatewayTurnProgressMixin:
                 _settle_progress_send(st, result)
             return True
         # First tool: send all accumulated text as a new message; editing unsupported: just this line.
-        result = await self._send_progress_text(st, "\n".join(st.progress_lines) if st.can_edit else msg)
+        first_text = "\n".join(st.progress_lines) if st.can_edit else msg
+        result = await self._send_progress_text(st, first_text)
         if self._settle_partial_progress(st, result, []):
             return True
         if st.owed_fresh and not result.success and not _note_flood(st, result) and _owed_send_failed(st):
@@ -951,7 +990,19 @@ class GatewayTurnProgressMixin:
         _settle_progress_send(st, result)
         if result.success and result.message_id:
             st.progress_msg_id = result.message_id
+            st.last_rendered_text = first_text
             st.owed_fresh, st.owed_send_failures = False, 0
+            ctx = self._ctx
+            if getattr(ctx, "replace_progress_with_final", False) and not getattr(ctx, "_progress_bubble_msg_id", None):
+                ctx._progress_bubble_msg_id = str(result.message_id)
+                ctx._progress_bubble_created_at = time.monotonic()
+                ctx._progress_bubble_expired = False
+                logger.info(
+                    "progress_bubble_created chat_type=%s is_first_turn=%s delay_s=%.1f",
+                    getattr(ctx.source, "chat_type", "unknown"),
+                    bool(getattr(ctx, "is_first_turn", False)),
+                    max(0.0, time.monotonic() - float(getattr(ctx, "_progress_phase_started_at", time.monotonic()))),
+                )
         if is_replace and not st.can_edit and result.success and result.message_id:
             st.suppress_replace_updates = True
         return True
@@ -983,6 +1034,114 @@ class GatewayTurnProgressMixin:
             await self._progress_send_or_edit(st, st.progress_lines[-1])
         return True
 
+    def _effective_progress_delay(self) -> float:
+        ctx = self._ctx
+        if getattr(ctx, "is_first_turn", False) and int(getattr(ctx, "progress_first_turn_delay_seconds", 0) or 0) > 0:
+            return float(ctx.progress_first_turn_delay_seconds)
+        return float(max(0, int(getattr(ctx, "progress_initial_delay_seconds", 0) or 0)))
+
+    def _effective_edit_interval(self) -> float:
+        configured = int(getattr(self._ctx, "progress_edit_interval_seconds", 0) or 0)
+        return float(configured) if configured > 0 else 1.5
+
+    def _progress_delay_pending(self, st) -> bool:
+        if st.progress_msg_id is not None:
+            return False
+        delay_s = self._effective_progress_delay()
+        if delay_s <= 0:
+            return False
+        phase_start = float(getattr(self._ctx, "_progress_phase_started_at", getattr(self._ctx, "turn_started_monotonic", time.monotonic())))
+        return (time.monotonic() - phase_start) < delay_s
+
+    async def _check_bubble_pre_expiry(self, st) -> bool:
+        ctx = self._ctx
+        if getattr(ctx, "_progress_clarify_active", False):
+            return False
+        if not (
+            getattr(ctx, "replace_progress_with_final", False)
+            and st.progress_msg_id is not None
+            and not getattr(ctx, "_progress_bubble_expired", False)
+            and getattr(ctx, "_progress_bubble_created_at", None) is not None
+        ):
+            return False
+        max_age_s = float(getattr(ctx, "progress_edit_max_age_seconds", 840) or 840)
+        age_s = time.monotonic() - float(ctx._progress_bubble_created_at)
+        if age_s < max_age_s:
+            return False
+        from gateway.progress_narrator import (
+            narrate_pre_expiry_handover,
+            progress_text,
+            sanitize_context_snippet,
+        )
+        if ctx.progress_mode == "friendly" and getattr(ctx, "progress_dynamic_narration", False):
+            handover = await narrate_pre_expiry_handover(
+                user_intent=sanitize_context_snippet(getattr(ctx, "message", None), max_len=200),
+                current_step=str(st.last_activity_key or "terminando la solicitud"),
+                elapsed_s=int(age_s),
+            )
+        else:
+            handover = progress_text("gateway.progress.continuing_in_new_message")
+        with suppress(Exception):
+            await self._edit_progress_message(st, st.progress_msg_id, handover)
+        ctx._progress_bubble_expired = True
+        st.suppress_replace_updates = True
+        st.last_rendered_text = handover
+        logger.info("progress_bubble_expired_handover age_s=%.1f", age_s)
+        return True
+
+    async def _render_friendly_update(self, st, raw_msg: str) -> str:
+        ctx = self._ctx
+        if ctx.progress_mode != "friendly":
+            return raw_msg
+        from gateway.progress_narrator import (
+            EMERGENCY_FALLBACK_ES,
+            narrate_progress,
+            sanitize_context_snippet,
+        )
+        if not getattr(ctx, "progress_dynamic_narration", False):
+            return EMERGENCY_FALLBACK_ES
+        elapsed_s = int(max(0.0, time.monotonic() - float(getattr(ctx, "turn_started_monotonic", time.monotonic()))))
+        return await narrate_progress(
+            user_intent=sanitize_context_snippet(getattr(ctx, "message", None), max_len=200),
+            current_step=raw_msg,
+            recent_steps=tuple(getattr(ctx, "_progress_recent_steps", ()) or ()),
+            elapsed_s=elapsed_s,
+            update_note=("paso largo en curso" if getattr(st, "heartbeat_update", False) else None),
+            previous_line=st.last_rendered_text,
+            fallback=EMERGENCY_FALLBACK_ES,
+        )
+
+    async def _emit_progress_tick(self, st, msg: Any, last_edit_ts: float, edit_interval: float) -> Optional[float]:
+        """Attempt one delayed/throttled progress send or edit. Returns updated ``last_edit_ts`` or None."""
+        ctx = self._ctx
+        if getattr(ctx, "_progress_clarify_active", False):
+            return None
+        if self._progress_delay_pending(st):
+            return None
+        if await self._check_bubble_pre_expiry(st):
+            return time.monotonic()
+        if st.progress_msg_id is not None:
+            remaining = edit_interval - (time.monotonic() - last_edit_ts)
+            if remaining > 0:
+                st.pending_raw_msg = str(msg)
+                await asyncio.sleep(min(remaining, 0.5))
+                return None
+            ceiling = int(getattr(ctx, "progress_heartbeat_max_interval_seconds", 0) or 0)
+            ceiling_due = ceiling > 0 and (time.monotonic() - last_edit_ts) >= float(ceiling)
+            if ctx.progress_mode == "friendly" and str(msg) == st.last_activity_key and not ceiling_due:
+                st.pending_raw_msg = None
+                return None
+        if not ctx._run_still_current():
+            return None
+        rendered = await self._render_friendly_update(st, str(msg))
+        if (ctx.progress_mode == "friendly" or rendered != str(msg)) and getattr(ctx, "progress_grouping", "accumulate") == "replace":
+            st.progress_lines = [rendered]
+        if not await self._progress_send_or_edit(st, rendered):
+            return None
+        st.last_activity_key = str(msg)
+        st.pending_raw_msg = None
+        return time.monotonic()
+
     async def send_progress_messages(self):
         ctx = self._ctx
         adapter = self._runner._delivery_adapter_for(ctx.source) if ctx.progress_queue else None
@@ -1000,7 +1159,7 @@ class GatewayTurnProgressMixin:
         if not supports_edit:
             st.can_edit = False
         last_edit_ts = 0.0
-        EDIT_INTERVAL = 1.5  # Minimum seconds between edits (Telegram flood control)
+        EDIT_INTERVAL = self._effective_edit_interval()
         while True:
             try:
                 if not ctx._run_still_current():
@@ -1019,21 +1178,33 @@ class GatewayTurnProgressMixin:
                     continue
                 msg = self._progress_absorb(st, raw)
                 if not await self._roll_progress_overflow_if_needed(st):
-                    # Throttle edits: batch rapid tool updates into fewer API calls (grammY pattern:
-                    # proactively rate-limit rather than react to 429s). Loop back to drain further
-                    # queued messages before sending a single batched edit.
-                    remaining = EDIT_INTERVAL - (time.monotonic() - last_edit_ts)
-                    if remaining > 0:
-                        await asyncio.sleep(remaining)
+                    updated_ts = await self._emit_progress_tick(st, msg, last_edit_ts, EDIT_INTERVAL)
+                    if updated_ts is None:
                         continue
-                    if not ctx._run_still_current():
-                        return
-                    if not await self._progress_send_or_edit(st, msg):
-                        continue
-                last_edit_ts = time.monotonic()
+                    last_edit_ts = updated_ts
+                else:
+                    last_edit_ts = time.monotonic()
                 await self._progress_restore_typing(st)
             except queue.Empty:
-                if time.monotonic() - last_edit_ts >= EDIT_INTERVAL and await self._deliver_flood_pending_progress(st):
+                if await self._check_bubble_pre_expiry(st):
+                    last_edit_ts = time.monotonic()
+                elif st.progress_msg_id is None and st.progress_lines and not self._progress_delay_pending(st) and ctx._run_still_current() and not self._agent_interrupted():
+                    updated_ts = await self._emit_progress_tick(st, st.progress_lines[-1], last_edit_ts, EDIT_INTERVAL)
+                    if updated_ts is not None:
+                        last_edit_ts = updated_ts
+                        await self._progress_restore_typing(st)
+                elif (
+                    st.progress_msg_id is not None
+                    and st.pending_raw_msg is not None
+                    and (time.monotonic() - last_edit_ts) >= EDIT_INTERVAL
+                    and ctx._run_still_current()
+                    and not self._agent_interrupted()
+                ):
+                    updated_ts = await self._emit_progress_tick(st, st.pending_raw_msg, last_edit_ts, EDIT_INTERVAL)
+                    if updated_ts is not None:
+                        last_edit_ts = updated_ts
+                        await self._progress_restore_typing(st)
+                elif time.monotonic() - last_edit_ts >= EDIT_INTERVAL and await self._deliver_flood_pending_progress(st):
                     last_edit_ts = time.monotonic()
                 await asyncio.sleep(0.3)
             except asyncio.CancelledError:

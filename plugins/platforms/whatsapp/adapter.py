@@ -1233,9 +1233,22 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
     @_needs_bridge
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
+        formatted = self.format_message(content)
         try:
-            async with self._bridge_req("post", "edit", 15, json={"chatId": to_whatsapp_jid(chat_id), "messageId": message_id, "message": content}) as resp:
-                return SendResult(success=True, message_id=message_id) if resp.status == 200 else SendResult(success=False, error=await resp.text())
+            async with self._bridge_req(
+                "post", "edit", 15,
+                json={"chatId": to_whatsapp_jid(chat_id), "messageId": message_id, "message": formatted},
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    extra_ids = tuple(str(mid) for mid in (data.get("messageIds") or []) if mid) if isinstance(data, dict) else ()
+                    return SendResult(
+                        success=True,
+                        message_id=message_id,
+                        continuation_message_ids=extra_ids,
+                        raw_response=data,
+                    )
+                return SendResult(success=False, error=await resp.text())
         except Exception as e:
             return SendResult(success=False, error=str(e))
 
@@ -1263,10 +1276,18 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
     async def send_clarify(self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
                            metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Multiple-choice clarify as a native poll (the pick arrives as message text for the normal intercept); else text prompt."""
+        """Multiple-choice clarify as a native poll (honors ``multi_select`` and trims trailing ``skip_hint``); else text prompt."""
         clean_choices = [str(choice).strip() for choice in (choices or []) if str(choice).strip()]
         if 2 <= len(clean_choices) <= 12:
-            result = await self.send_poll(chat_id, str(question or "").strip(), clean_choices, selectable_count=1)
+            is_multi = False
+            with suppress(Exception):
+                from approval import clarify_gateway as clarify_mod
+                pending = clarify_mod.get_pending(clarify_id)
+                is_multi = bool(pending.multi_select) if pending is not None else False
+            from gateway.progress_narrator import strip_clarify_skip_hint
+            poll_question = strip_clarify_skip_hint(str(question or "").strip())
+            selectable_count = 0 if is_multi else 1
+            result = await self.send_poll(chat_id, poll_question, clean_choices, selectable_count=selectable_count)
             if result.success:
                 return result
             logger.warning("[%s] Native WhatsApp clarify poll failed; falling back to text: %s", self.name, result.error)
@@ -1817,8 +1838,26 @@ def register(ctx) -> None:
         setup_fn=interactive_setup, apply_yaml_config_fn=_apply_yaml_config, cron_deliver_env_var="WHATSAPP_HOME_CHANNEL",
         standalone_sender_fn=_standalone_send, max_message_length=4096, emoji="💬", allow_update_command=True,
         platform_hint=_PLATFORM_HINT,
-        # Baileys bridge supports /edit.
+        # Baileys bridge supports /edit. Canonical WhatsApp UX defaults apply uniformly across all profiles.
         display_tier="medium",
+        display_overrides={
+            "tool_progress": "friendly",
+            "tool_progress_grouping": "replace",
+            "tool_preview_length": 0,
+            "friendly_tool_labels": True,
+            "long_running_notifications": True,
+            "show_reasoning": False,
+            "interim_assistant_messages": False,
+            "busy_ack_detail": False,
+            "cleanup_progress": False,
+            "progress_initial_delay_seconds": 15,
+            "progress_first_turn_delay_seconds": 25,
+            "progress_edit_interval_seconds": 25,
+            "progress_heartbeat_max_interval_seconds": 60,
+            "progress_dynamic_narration": True,
+            "replace_progress_with_final": True,
+            "progress_edit_max_age_seconds": 840,
+        },
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )

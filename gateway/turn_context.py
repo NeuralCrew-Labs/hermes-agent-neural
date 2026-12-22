@@ -8,6 +8,7 @@ single-element lists so mutation stays visible to the outer body.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Any, Callable, List, Optional
 
 from agent.session_activity import AwakeIdleMeter
@@ -45,6 +46,22 @@ class TurnContext:
     _cleanup_msg_ids: list[str] = field(default_factory=list)
     _progress_metadata: Optional[dict] = None
     _progress_reply_to: Optional[Any] = None
+    # Delayed single-bubble progress + edit-in-place final handoff (0 / False = legacy behavior).
+    progress_initial_delay_seconds: int = 0
+    progress_first_turn_delay_seconds: int = 0
+    progress_edit_interval_seconds: int = 0
+    progress_heartbeat_max_interval_seconds: int = 0
+    progress_dynamic_narration: bool = False
+    replace_progress_with_final: bool = False
+    progress_edit_max_age_seconds: int = 840
+    turn_started_monotonic: float = field(default_factory=time.monotonic)
+    is_first_turn: bool = False
+    _progress_bubble_msg_id: Optional[str] = None
+    _progress_bubble_created_at: Optional[float] = None
+    _progress_bubble_expired: bool = False
+    _progress_phase_started_at: float = field(default_factory=time.monotonic)
+    _progress_recent_steps: list[str] = field(default_factory=list)
+    _progress_clarify_active: bool = False
     message: Optional[str] = None  # the only rebindable field
     # turn parameters / config snapshots (read-only in run_sync)
     history: Any = None

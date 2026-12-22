@@ -932,6 +932,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _thinking_enabled=_thinking_enabled, _native_slack_task_cards=_native_slack_task_cards,
             needs_progress_queue=tool_progress_enabled or _thinking_enabled or _native_slack_task_cards,
             _generic_status_phrase=_generic_status_phrase,
+            progress_initial_delay_seconds=int(resolve_display_setting(user_config, platform_key, "progress_initial_delay_seconds", 0) or 0),
+            progress_first_turn_delay_seconds=int(resolve_display_setting(user_config, platform_key, "progress_first_turn_delay_seconds", 0) or 0),
+            progress_edit_interval_seconds=int(resolve_display_setting(user_config, platform_key, "progress_edit_interval_seconds", 0) or 0),
+            progress_heartbeat_max_interval_seconds=int(resolve_display_setting(user_config, platform_key, "progress_heartbeat_max_interval_seconds", 0) or 0),
+            progress_dynamic_narration=bool(resolve_display_setting(user_config, platform_key, "progress_dynamic_narration", False)),
+            replace_progress_with_final=bool(resolve_display_setting(user_config, platform_key, "replace_progress_with_final", False)),
+            progress_edit_max_age_seconds=int(resolve_display_setting(user_config, platform_key, "progress_edit_max_age_seconds", 840) or 840),
         )
 
     # _RunAgentDisplay fields copied verbatim onto the TurnContext.
@@ -940,6 +947,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         "progress_grouping", "tool_progress_enabled", "log_queue", "resolve_display_setting",
         "user_config", "enabled_toolsets", "disabled_toolsets", "log_mode_enabled",
         "interim_assistant_messages_enabled", "needs_progress_queue", "_native_slack_task_cards",
+        "progress_initial_delay_seconds", "progress_first_turn_delay_seconds",
+        "progress_edit_interval_seconds", "progress_heartbeat_max_interval_seconds",
+        "progress_dynamic_narration", "replace_progress_with_final", "progress_edit_max_age_seconds",
     )
 
     def _run_agent_build_turn_context(
@@ -958,7 +968,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # adapter type, so a fake adapter without it means "can't delete", not a crash).
         _cleanup_progress = bool(
             disp.resolve_display_setting(disp.user_config, disp.platform_key, "cleanup_progress")
-        )
+        ) and not bool(getattr(disp, "replace_progress_with_final", False))
         _cleanup_adapter = self._delivery_adapter_for(source) if _cleanup_progress else None
         if _cleanup_adapter is not None and getattr(type(_cleanup_adapter), "delete_message", None) in (
             None, BasePlatformAdapter.delete_message,
@@ -973,6 +983,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _run_still_current=self._run_still_current_fn(session_key, run_generation),
             progress_queue=queue.Queue() if disp.needs_progress_queue else None,
             _voice_ack_guild=_voice_ack_guild, _voice_ack_loop=asyncio.get_running_loop(),
+            is_first_turn=not bool(turn_params.get("history")),
             **{name: getattr(disp, name) for name in self._DISPLAY_TO_TURN_CTX}, **turn_params,
         )
         turn_runner = TurnRunner(self, turn_ctx)
@@ -1994,42 +2005,77 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _long_running_mode = disp._display_surface_mode("long_running_notifications", default=True, allow_generic=True)
         if _NOTIFY_INTERVAL <= 0 or _long_running_mode == "off":
             return
+        _is_friendly = getattr(turn_ctx, "progress_mode", "") == "friendly"
+        _init_delay = (
+            float(turn_ctx.progress_first_turn_delay_seconds)
+            if (getattr(turn_ctx, "is_first_turn", False) and int(getattr(turn_ctx, "progress_first_turn_delay_seconds", 0) or 0) > 0)
+            else float(max(0, int(getattr(turn_ctx, "progress_initial_delay_seconds", 0) or 0)))
+        )
+        _heartbeat_ceiling = int(getattr(turn_ctx, "progress_heartbeat_max_interval_seconds", 0) or 0)
+        _edit_interval = int(getattr(turn_ctx, "progress_edit_interval_seconds", 0) or 0)
+        _loop_interval = float(_heartbeat_ceiling or _edit_interval or _NOTIFY_INTERVAL)
+        _first_sleep = _init_delay if _init_delay > 0 else float(_NOTIFY_INTERVAL)
         source, session_key, agent_holder = turn_ctx.source, turn_ctx.session_key, turn_ctx.agent_holder
         _status_thread_metadata = turn_ctx._status_thread_metadata
         if not (_notify_adapter := self._delivery_adapter_for(source)):
             return
         _heartbeat_msg_id: Optional[str] = None
+        _is_first_tick = True
         while True:
-            await asyncio.sleep(_NOTIFY_INTERVAL)
+            await asyncio.sleep(_first_sleep if _is_first_tick else _loop_interval)
+            _is_first_tick = False
             if not self._should_emit_long_running_notification(
                 session_key, agent_holder[0], _executor_task_holder[0]
             ):
                 break
+            if getattr(turn_ctx, "_progress_clarify_active", False):
+                continue
             _notify_adapter = self._delivery_adapter_for(source) or _notify_adapter  # reconnects retire it (#138133)
             _elapsed_s = int(time.time() - _notify_start)
             _elapsed_mins = int(_elapsed_s // 60)
             _elapsed_str = format_duration_es(_elapsed_s)
-            # Terse heartbeat by default; the iteration counter is gated on busy_ack_detail.
-            _status_detail = ""
-            _want_iteration_detail = bool(
-                disp.resolve_display_setting(disp.user_config, disp.platform_key, "busy_ack_detail", False)
-            )
             _a = self._agent_activity_summary(agent_holder[0])
-            with suppress(Exception):
-                if _a:
-                    _parts = []
-                    if _want_iteration_detail:
-                        _parts.append(format_iteration_progress(_a["api_call_count"], _a["max_iterations"]))
-                    _action = activity_label(_a) or _a.get("current_tool") or _a.get("last_activity_desc")
-                    if _action:
-                        _parts.append(str(_action))
-                    if _parts:
-                        _status_detail = " — " + ", ".join(_parts)
-            _heartbeat_text = (
-                disp._generic_status_phrase("status")
-                if _long_running_mode == "generic"
-                else t("gateway.progress.working_heartbeat", duration=_elapsed_str, minutes=max(1, _elapsed_mins), detail=_status_detail)
-            )
+            if _is_friendly:
+                _step_hint = activity_label(_a) if _a else ""
+                _heartbeat_text = str(_step_hint or "avanzando con la solicitud")
+                if getattr(turn_ctx, "progress_queue", None) is None:
+                    from gateway.progress_narrator import (
+                        EMERGENCY_FALLBACK_ES,
+                        narrate_progress,
+                        sanitize_context_snippet,
+                    )
+                    if getattr(turn_ctx, "progress_dynamic_narration", False):
+                        _heartbeat_text = await narrate_progress(
+                            user_intent=sanitize_context_snippet(getattr(turn_ctx, "message", None), max_len=200),
+                            current_step=_heartbeat_text,
+                            recent_steps=tuple(getattr(turn_ctx, "_progress_recent_steps", ()) or ()),
+                            elapsed_s=_elapsed_s,
+                            update_note="paso largo en curso",
+                            fallback=EMERGENCY_FALLBACK_ES,
+                        )
+                    else:
+                        _heartbeat_text = EMERGENCY_FALLBACK_ES
+            else:
+                # Terse heartbeat by default; the iteration counter is gated on busy_ack_detail.
+                _status_detail = ""
+                _want_iteration_detail = bool(
+                    disp.resolve_display_setting(disp.user_config, disp.platform_key, "busy_ack_detail", False)
+                )
+                with suppress(Exception):
+                    if _a:
+                        _parts = []
+                        if _want_iteration_detail:
+                            _parts.append(format_iteration_progress(_a["api_call_count"], _a["max_iterations"]))
+                        _action = activity_label(_a) or _a.get("current_tool") or _a.get("last_activity_desc")
+                        if _action:
+                            _parts.append(str(_action))
+                        if _parts:
+                            _status_detail = " — " + ", ".join(_parts)
+                _heartbeat_text = (
+                    disp._generic_status_phrase("status")
+                    if _long_running_mode == "generic"
+                    else t("gateway.progress.working_heartbeat", duration=_elapsed_str, minutes=max(1, _elapsed_mins), detail=_status_detail)
+                )
             try:
                 if getattr(turn_ctx, "progress_queue", None) is not None:
                     from gateway.run_turn_progress import _ProgressStatusUpdate
@@ -2169,6 +2215,27 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 turn_ctx, progress_task=progress_task, log_task=log_task, interrupt_monitor=interrupt_monitor,
                 _notify_task=_notify_task, tracking_task=tracking_task, stream_task=stream_task,
             )
+
+        if (
+            getattr(turn_ctx, "replace_progress_with_final", False)
+            and getattr(turn_ctx, "_progress_bubble_msg_id", None)
+            and getattr(turn_ctx, "_progress_bubble_created_at", None) is not None
+            and not getattr(turn_ctx, "_progress_bubble_expired", False)
+            and turn_ctx.session_key
+        ):
+            _final_adapter = self._delivery_adapter_for(source)
+            if _final_adapter is not None and hasattr(_final_adapter, "register_final_edit_target"):
+                from gateway.platforms.base import _FinalEditTarget
+                _final_adapter.register_final_edit_target(
+                    turn_ctx.session_key,
+                    _FinalEditTarget(
+                        chat_id=source.chat_id,
+                        message_id=str(turn_ctx._progress_bubble_msg_id),
+                        created_at=float(turn_ctx._progress_bubble_created_at),
+                        max_age_s=float(getattr(turn_ctx, "progress_edit_max_age_seconds", 840) or 840),
+                        generation=turn_ctx.run_generation,
+                    ),
+                )
 
         await self._run_agent_mark_streamed_delivery(response, turn_ctx)
         register_bubble_cleanup(response, turn_ctx)
