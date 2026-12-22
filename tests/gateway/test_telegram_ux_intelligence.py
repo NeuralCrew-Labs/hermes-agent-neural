@@ -153,6 +153,16 @@ async def test_t1_try_edit_final_response_passes_finalize_true():
     adapter.edit_message.assert_awaited_once_with("8709909260", "77", "Respuesta *final*", finalize=True)
 
 
+def test_t1_markdown_v2_adds_blank_line_before_glued_heading_outside_code():
+    from plugins.platforms.telegram.telegram_markdown import to_markdown_v2
+
+    raw = "Intro line\n## Section\n- item\n\n```python\nline\n# comment\n```"
+    out = to_markdown_v2(raw)
+    assert "Intro line\n\n*Section*\n" in out
+    assert "line\n# comment" in out
+    assert "line\n\n# comment" not in out
+
+
 # ── T2: Human batch delay, _batch_items[], and smart busy mode ───────────────
 
 
@@ -293,6 +303,36 @@ async def test_t2_telegram_quick_reply_uses_finalize_true_without_preformat():
     assert kwargs["content"] == "Ya casi listo *ok*"
     assert kwargs["finalize"] is True
     ctx.progress_queue.put.assert_called_once_with(("__reset__",))
+
+
+@pytest.mark.asyncio
+async def test_t2_smart_busy_stale_turn_requeues_instead_of_steering_dead_agent():
+    from gateway.run_busy import GatewayBusySessionMixin
+
+    class _B(GatewayBusySessionMixin):
+        pass
+
+    b = _B.__new__(_B)
+    running_agent = MagicMock()
+    running_agent.steer = MagicMock()
+    stale_state = SimpleNamespace(turn=SimpleNamespace(agent=None, ctx=None, started_ts=0.0, running_event=lambda: None))
+    initial_state = SimpleNamespace(turn=SimpleNamespace(agent=running_agent, ctx=None, started_ts=0.0, running_event=lambda: None))
+    b._peek_session_state = MagicMock(return_value=stale_state)
+    b._resolve_busy_steer_or_redirect = AsyncMock()
+    b._deliver_whatsapp_quick_reply = AsyncMock()
+
+    adapter = _tg_adapter()
+    ev = _tg_event("ajusta la tabla", chat_type="dm")
+    with patch(
+        "gateway.whatsapp_intake_arbiter.arbitrate_busy_batch",
+        new=AsyncMock(return_value=SimpleNamespace(action="STEER", confidence=0.93, used_fallback=False)),
+    ):
+        consumed = await b._handle_whatsapp_smart_busy(
+            ev, ev.source, "agent:roshi:telegram:dm:996914419", adapter, initial_state, running_agent,
+        )
+    assert consumed is False
+    b._resolve_busy_steer_or_redirect.assert_not_awaited()
+    running_agent.steer.assert_not_called()
 
 
 # ── T3: Telegram GroupSocialArbiter, topics & ingest bypass ──────────────────

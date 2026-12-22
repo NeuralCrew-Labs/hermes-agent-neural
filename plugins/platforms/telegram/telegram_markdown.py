@@ -379,6 +379,9 @@ def to_markdown_v2(content: str) -> str:
         text,
     )
 
+    # 1b) Guarantee a blank line before headings glued onto a preceding line (outside fenced code).
+    text = re.sub(r'(?m)(^[^\n]+)\n(#{1,6}\s+\S)', r'\1\n\n\2', text)
+
     # 2) Protect inline code (`...` and GFM's backtick-free ``...``) in one pass.
     text = _stash_inline_code(text, _ph)
 

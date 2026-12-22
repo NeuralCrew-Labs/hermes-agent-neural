@@ -1048,6 +1048,19 @@ class GatewayBusySessionMixin:
             "whatsapp_smart_busy action=%s confidence=%.2f fallback=%s items=%d session=%s",
             verdict.action, verdict.confidence, verdict.used_fallback, len(batch_items), session_key,
         )
+        _live_state = self._peek_session_state(session_key) if hasattr(self, "_peek_session_state") else state
+        _live_turn = getattr(_live_state, "turn", None) if _live_state is not None else None
+        _turn_still_live = (
+            (_live_turn is not None and getattr(_live_turn, "agent", None) is running_agent)
+            if hasattr(self, "_peek_session_state")
+            else True
+        )
+        if verdict.action in {"STEER", "QUICK_REPLY"} and not _turn_still_live:
+            logger.info(
+                "whatsapp_smart_busy_stale_turn action=%s session=%s — requeueing",
+                verdict.action, session_key,
+            )
+            return False
         if verdict.action == "ABSORB":
             return True
         if verdict.action == "QUEUE":
