@@ -384,3 +384,54 @@ def test_resolve_group_arbiter_settings_inherits_root_and_allows_profile_overrid
     assert overridden["group_escalation_targets"] == ["admin1@lid"]
     assert overridden["group_policies"] == {"internal@g.us": "internal", "shared@g.us": "multi_agent"}
     clear_root_defaults_cache()
+
+
+def test_startup_guard_allows_arbiter_gated_whatsapp_open_group_policy(monkeypatch):
+    from gateway.config import GatewayConfig
+    from gateway.group_social_arbiter import clear_root_defaults_cache
+    from gateway.run import _own_policy_open_startup_violation
+
+    clear_root_defaults_cache()
+    monkeypatch.delenv("GATEWAY_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.setenv("WHATSAPP_ALLOW_ALL_USERS", "false")
+    monkeypatch.delenv("WHATSAPP_GROUP_SOCIAL_ARBITER", raising=False)
+    monkeypatch.setattr(
+        "gateway.group_social_arbiter.load_root_whatsapp_group_defaults",
+        lambda root_home=None: {},
+    )
+
+    cfg_protected = GatewayConfig()
+    cfg_protected.platforms = {
+        Platform.WHATSAPP: PlatformConfig(
+            enabled=True,
+            extra={"dm_policy": "allowlist", "group_policy": "open", "group_social_arbiter": True},
+        )
+    }
+    assert _own_policy_open_startup_violation(cfg_protected) is None
+
+    cfg_default_arbiter = GatewayConfig()
+    cfg_default_arbiter.platforms = {
+        Platform.WHATSAPP: PlatformConfig(
+            enabled=True,
+            extra={"dm_policy": "allowlist", "group_policy": "open"},
+        )
+    }
+    assert _own_policy_open_startup_violation(cfg_default_arbiter) is None
+
+    cfg_unprotected_group = GatewayConfig()
+    cfg_unprotected_group.platforms = {
+        Platform.WHATSAPP: PlatformConfig(
+            enabled=True,
+            extra={"dm_policy": "allowlist", "group_policy": "open", "group_social_arbiter": False},
+        )
+    }
+    assert _own_policy_open_startup_violation(cfg_unprotected_group) is not None
+
+    cfg_open_dm = GatewayConfig()
+    cfg_open_dm.platforms = {
+        Platform.WHATSAPP: PlatformConfig(
+            enabled=True,
+            extra={"dm_policy": "open", "group_policy": "open", "group_social_arbiter": True},
+        )
+    }
+    assert _own_policy_open_startup_violation(cfg_open_dm) is not None

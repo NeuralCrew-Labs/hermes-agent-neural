@@ -159,6 +159,31 @@ def resolve_group_arbiter_settings(
     }
 
 
+_TRUTHY_FLAGS = frozenset({"true", "1", "yes", "on"})
+
+
+def is_group_social_arbiter_enabled(
+    extra: Optional[dict[str, Any]],
+    *,
+    env_value: Optional[str] = None,
+    root_home: Optional[Path] = None,
+) -> bool:
+    """Single source of truth: explicit ``extra`` -> scoped env -> root config -> default ``True``."""
+    local = extra if isinstance(extra, dict) else {}
+    if local.get("group_social_arbiter") is not None:
+        raw = local["group_social_arbiter"]
+        return raw.strip().lower() in _TRUTHY_FLAGS if isinstance(raw, str) else bool(raw)
+    if env_value is not None and str(env_value).strip() != "":
+        return str(env_value).strip().lower() in _TRUTHY_FLAGS
+    try:
+        root_raw = load_root_whatsapp_group_defaults(root_home).get("group_social_arbiter")
+        if root_raw is not None:
+            return root_raw.strip().lower() in _TRUTHY_FLAGS if isinstance(root_raw, str) else bool(root_raw)
+    except Exception:  # health: allow BLE001 -- fall back to safe default True
+        pass
+    return True
+
+
 @dataclass(frozen=True)
 class GroupSocialVerdict:
     action: str

@@ -58,6 +58,7 @@ engine_patches:
       - gateway/group_social_arbiter.py
       - gateway/platforms/whatsapp_common.py
       - gateway/platforms/helpers.py
+      - gateway/run.py
       - gateway/run_inbound.py
       - plugins/platforms/whatsapp/adapter.py
     summary: "Native gateway group social arbiter (Option C) enabled opt-out by default with root-to-profile inheritance, group_policy: open conservative client default, passive ring-buffer, anti-loop, ESCALATE_DM, fail-closed mention fallback, and bare-number mention fix."

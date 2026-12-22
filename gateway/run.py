@@ -2130,6 +2130,11 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
         ).strip().lower()
         if dm_policy != "open" and group_policy != "open":
             continue
+        if dm_policy != "open" and group_policy == "open" and platform == Platform.WHATSAPP:
+            from gateway.group_social_arbiter import is_group_social_arbiter_enabled
+
+            if is_group_social_arbiter_enabled(extra, env_value=_getenv("WHATSAPP_GROUP_SOCIAL_ARBITER")):
+                continue
         gateway_allow_all = _getenv("GATEWAY_ALLOW_ALL_USERS", "").lower() in {"true", "1", "yes"}
         if gateway_allow_all or (
                 allow_all_env and _getenv(allow_all_env, "").lower() in {"true", "1", "yes"}):
